@@ -90,6 +90,8 @@ export async function sendAttachment(
   mimeType: string,
   chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<MessageId> {
+  if (client.network.mode === "private")
+    throw new Error("Attachments require a direct connection; sign out of private routing before transferring files");
   const transfer = prepareAttachment(client.crypto, client.codec, file, filename, mimeType);
 
   // Create attachment offer

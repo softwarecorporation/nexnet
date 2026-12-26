@@ -8,8 +8,8 @@
  */
 
 import { PRESENCE_POLL_INTERVAL_MS, DM_X3DH_QUEUE_FORMAT } from "@nexnet/types";
-import type { OutboundQueueLike, OutboundQueueItem } from "@nexnet/types";
-import { verifyDeliveryReceipt } from "@nexnet/protocol";
+import type { OutboundQueueLike, OutboundQueueItem, RecordedIdentityAuthority } from "@nexnet/types";
+import { verifyDeliveryReceipt, identityProofFromJson } from "@nexnet/protocol";
 import type { NexnetClient } from "./client.js";
 
 export class QueueManager {
@@ -37,16 +37,33 @@ export class QueueManager {
         this.processQueue(client, msg.identityId);
       }
     };
-    this.receiptHandler = (data) => {
+    this.receiptHandler = async (data) => {
       if (typeof data !== "object" || data === null || !("receipt" in data)) return;
-      const receipt = verifyDeliveryReceipt(data.receipt, client.identityId);
+      let authority: RecordedIdentityAuthority | undefined;
+      if (client.identityChain) {
+        try {
+          const raw = data.receipt;
+          if (typeof raw !== "object" || raw === null || !("auth" in raw)) return;
+          const proof = identityProofFromJson(raw.auth);
+          if (proof.chainId !== client.identityChain.id) return;
+          const certificate = await client.identityChain.resolveDeviceCertificate(
+            proof.certificate.accountId,
+            proof.certificate.deviceId,
+          );
+          if (!certificate) return;
+          authority = { chainId: client.identityChain.id, certificate };
+        } catch {
+          return;
+        }
+      }
+      const receipt = verifyDeliveryReceipt(data.receipt, client.identityId, Date.now(), authority);
       if (!receipt) return;
       const item = this.queue
         .pendingForRecipient(receipt.recipientIdentityId)
         .find((pending) => Buffer.from(pending.messageId).equals(Buffer.from(receipt.messageId)));
       if (this.client !== client || item?.encryptionFormat !== DM_X3DH_QUEUE_FORMAT) return;
       try {
-        this.queue.markDelivered(receipt.messageId, data.receipt);
+        this.queue.markDelivered(receipt.messageId, data.receipt, authority);
       } catch (error) {
         client.emit("error", {
           type: "delivery_receipt_store_failed",

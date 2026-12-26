@@ -1,8 +1,17 @@
 export { NexnetClient } from "./client.js";
 export type { NexnetClientConfig, EventType, EventHandler } from "./client.js";
+export { directNetwork } from "./network.js";
+export type { ClientNetwork, NetworkFetch } from "./network.js";
+export { DiscoveryClient, DiscoveryRequestError } from "./discovery.js";
+export type { DiscoveryProfile, DiscoveryMatch, DiscoveryGroup } from "./discovery.js";
 export { DEVICE_CERT_LIFETIME_MS } from "./device-lifecycle.js";
 export type { DeviceCertificateRenewer } from "./device-lifecycle.js";
-export { createPersistentClient, openPersistentClient } from "./persistent-client.js";
+export {
+  createPersistentClient,
+  openPersistentClient,
+  reauthorizePersistentClient,
+  DEFAULT_DEVICE_LIMITS,
+} from "./persistent-client.js";
 export type {
   DeviceCredentials,
   StoredInboxMessage,
@@ -102,9 +111,12 @@ export {
   sendGroupMessage,
   onGroupMessage,
   publishMlsKeyPackage,
-  applyGroupMembershipMessage,
   listGroupMembers,
-  clearMlsGroups,
+  flushGroupDeliveries,
+  groupInbox,
+  groupInfo,
+  renameGroup,
+  closeGroup,
 } from "./mls-groups.js";
 
 export { QueueManager } from "./queue-manager.js";

@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach } from "bun:test";
 import type { DataChannelLike, PeerConnectionFactory, PeerConnectionLike, SessionDescriptionLike } from "../webrtc.js";
 import { PeerManager } from "../webrtc.js";
 import type { NexnetClient } from "../client.js";
+import { directNetwork } from "../network.js";
 
 type Handler = (data: unknown) => void;
 
@@ -9,6 +10,7 @@ function mockClient() {
   const handlers = new Map<string, Set<Handler>>();
   const sent: Array<Record<string, unknown>> = [];
   const client = {
+    network: directNetwork,
     identityId: new Uint8Array(32).fill(0x11),
     online: true,
     on(event: string, h: Handler) {

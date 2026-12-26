@@ -17,6 +17,7 @@ import type {
 } from "@nexnet/types";
 import { EventLog, OutboundQueue } from "@nexnet/storage";
 import { publicKeyFromSecret } from "@nexnet/crypto";
+import type { NexnetChain } from "@nexnet/chain";
 import { signDeliveryReceipt, signIdentityAuthJson, type IdentitySigner } from "@nexnet/protocol";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -25,6 +26,8 @@ import { QueueManager } from "./queue-manager.js";
 import { DeviceCertificateLifecycle, type DeviceCertificateRenewer } from "./device-lifecycle.js";
 import type { PersistentDmState, StoredInboxMessage } from "./persistent-client.js";
 import { publishLocalPrekeys } from "./prekey-network.js";
+import { groupState } from "./mls-groups.js";
+import { directNetwork, type ClientNetwork } from "./network.js";
 
 export type EventType =
   | "dm"
@@ -39,6 +42,7 @@ export type EventType =
   | "verified_delivery_receipt"
   | "connected"
   | "disconnected"
+  | "closed"
   | "reconnecting"
   | "auth_failed"
   | "error";
@@ -53,6 +57,8 @@ export interface NexnetClientConfig {
   relayUrl: string;
   /** Presence service base URL; used to publish and fetch X3DH prekey bundles. */
   presenceUrl?: string;
+  /** Applies to service requests and disables direct peer connections in private mode. */
+  network?: ClientNetwork;
   storagePath: string;
   /** Local-storage key material; certified auth, receipts and DMs use deviceSigningSecretKey. */
   signingSecretKey: Uint8Array;
@@ -60,6 +66,8 @@ export interface NexnetClientConfig {
   deviceSigningPublicKey?: Uint8Array;
   deviceCertificate?: DeviceCertificate;
   deviceCertificateResolver?: DeviceCertificateResolver;
+  /** Pin the account authority to this chain, including external-wallet identities. */
+  identityChain?: NexnetChain;
   rootPublicKey?: Uint8Array;
   /** Obtain a root-signed renewal from the principal's signer; never return root key material. */
   renewDeviceCertificate?: DeviceCertificateRenewer;
@@ -82,6 +90,7 @@ export class NexnetClient {
   readonly codec: CborCdeCodec;
   readonly relayUrl: string;
   readonly presenceUrl?: string;
+  readonly network: ClientNetwork;
   readonly storagePath: string;
   readonly signingSecretKey: Uint8Array;
   // Replaceable via setDeviceCredentials so a long-running client can renew its certificate.
@@ -89,6 +98,7 @@ export class NexnetClient {
   deviceSigningPublicKey?: Uint8Array;
   deviceCertificate?: DeviceCertificate;
   readonly deviceCertificateResolver?: DeviceCertificateResolver;
+  readonly identityChain?: NexnetChain;
   readonly rootPublicKey?: Uint8Array;
   readonly persistentState?: PersistentDmState;
   private _closed = false;
@@ -122,12 +132,18 @@ export class NexnetClient {
     this.codec = config.codec;
     this.relayUrl = config.relayUrl;
     this.presenceUrl = config.presenceUrl;
+    this.network = config.network ?? directNetwork;
+    if (this.network.mode === "private" && config.identityChain && config.identityChain.fetch !== this.network.fetch)
+      throw new Error("Private routing requires the chain to use the same network adapter");
     this.storagePath = config.storagePath;
     this.signingSecretKey = config.signingSecretKey;
     this.deviceSigningSecretKey = config.deviceSigningSecretKey;
     this.deviceSigningPublicKey = config.deviceSigningPublicKey;
     this.deviceCertificate = config.deviceCertificate;
-    this.deviceCertificateResolver = config.deviceCertificateResolver;
+    this.identityChain = config.identityChain;
+    this.deviceCertificateResolver = config.identityChain
+      ? config.identityChain.resolveDeviceCertificate.bind(config.identityChain)
+      : config.deviceCertificateResolver;
     this.rootPublicKey = config.rootPublicKey;
     this.persistentState = config.persistentState;
     this._maxReconnectAttempts = config.maxReconnectAttempts ?? 0;
@@ -140,6 +156,7 @@ export class NexnetClient {
 
     this._identityHex = Buffer.from(config.identityId).toString("hex");
     this._deviceHex = Buffer.from(config.deviceId).toString("hex");
+    if (this.persistentState) groupState(this);
   }
 
   get online(): boolean {
@@ -162,6 +179,15 @@ export class NexnetClient {
    * otherwise the root key itself.
    */
   identitySigner(): IdentitySigner {
+    if (this.identityChain) {
+      if (!this.deviceCertificate || !this.deviceSigningSecretKey)
+        throw new Error("Chain identity requires a certified device");
+      return {
+        chainId: this.identityChain.id,
+        certificate: this.deviceCertificate,
+        secretKey: this.deviceSigningSecretKey,
+      };
+    }
     if (this.deviceCertificate && this.deviceSigningSecretKey && this.rootPublicKey) {
       return {
         rootPublicKey: this.rootPublicKey,
@@ -234,6 +260,7 @@ export class NexnetClient {
   }
 
   async disconnect(): Promise<void> {
+    const wasOnline = this._online;
     this._intentionalClose = true;
     this._connectionGeneration++;
     this._deviceLifecycle?.stop();
@@ -242,18 +269,19 @@ export class NexnetClient {
     this._queueManager = null;
     this._outboundQueue?.close();
     this._outboundQueue = null;
-    if (this._ws) {
-      this._ws.close();
-      this._ws = null;
-    }
+    const ws = this._ws;
+    this._ws = null;
     this._online = false;
     this._reconnectAttempts = 0;
+    ws?.close();
+    if (wasOnline) this.emit("disconnected", null);
   }
 
   /** Disconnect keeps ownership for reconnect. close permanently releases device state. */
   async close(): Promise<void> {
     if (this._closed) return;
     this._closed = true;
+    this.emit("closed", null);
     await this.disconnect();
     this._eventLog?.close();
     this.persistentState?.store.close();
@@ -443,7 +471,7 @@ export class NexnetClient {
       let ws: WebSocket;
 
       try {
-        ws = new WebSocket(wsUrl);
+        ws = this.network.webSocket(wsUrl);
       } catch (err) {
         reject(err);
         return;
@@ -611,6 +639,7 @@ export class NexnetClient {
       case "group_message":
       case "group.message":
       case "group.membership":
+      case "group_frame":
         this.emit("group_message", msg);
         break;
       case "presence":

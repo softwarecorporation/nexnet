@@ -13,10 +13,12 @@ import {
   signIdentityAuthJson,
   verifyIdentityAuthJson,
   type IdentitySigner,
+  type IdentityAuthVerifier,
 } from "@nexnet/protocol";
 import type { NexnetClient } from "./client.js";
 import { createLocalPrekeys, exportBundle, type PrekeyBundle } from "./x3dh.js";
 import { installLocalPrekeys, publishBundle } from "./prekeys.js";
+import type { NetworkFetch } from "./network.js";
 
 /** Root public keys proven by a fetched bundle's identity proof (identity hex → key). */
 const verifiedRootKeys = new Map<string, Uint8Array>();
@@ -88,7 +90,7 @@ export async function publishBundleRemote(
   identityId: IdentityId,
   bundle: PrekeyBundle,
   signer: IdentitySigner,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: NetworkFetch = fetch,
 ): Promise<void> {
   const body = signIdentityAuthJson(signer, "prekeys.publish", identityId, {
     ...bundleToNetwork(identityId, bundle),
@@ -114,7 +116,8 @@ export async function publishBundleRemote(
 export async function fetchBundleRemote(
   presenceBaseUrl: string,
   peerIdentityId: IdentityId,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: NetworkFetch = fetch,
+  verifyAuth: IdentityAuthVerifier = verifyIdentityAuthJson,
 ): Promise<PrekeyBundle | null> {
   const idHex = toHex(peerIdentityId);
   const resp = await fetchImpl(`${trimBase(presenceBaseUrl)}/prekeys/${encodeURIComponent(idHex)}`);
@@ -127,10 +130,11 @@ export async function fetchBundleRemote(
     auth?: unknown;
     issuedAt?: number;
   };
-  if (signed.identityId !== idHex || !verifyIdentityAuthJson(signed, "prekeys.publish", idHex)) {
+  if (signed.identityId !== idHex || !(await verifyAuth(signed, "prekeys.publish", idHex))) {
     throw new Error("prekey bundle is not signed by the requested identity");
   }
-  verifiedRootKeys.set(idHex, identityProofFromJson(signed.auth).rootPublicKey);
+  const proof = identityProofFromJson(signed.auth);
+  if (proof.rootPublicKey) verifiedRootKeys.set(idHex, proof.rootPublicKey);
   const bundle = bundleFromNetwork(signed);
   publishBundle(peerIdentityId, bundle);
   return bundle;
@@ -140,7 +144,7 @@ export async function removeBundleRemote(
   presenceBaseUrl: string,
   identityId: IdentityId,
   signer: IdentitySigner,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: NetworkFetch = fetch,
 ): Promise<void> {
   const idHex = toHex(identityId);
   const body = signIdentityAuthJson(signer, "prekeys.remove", identityId, {
@@ -164,11 +168,16 @@ export async function removeBundleRemote(
 export async function publishLocalPrekeys(
   client: NexnetClient,
   oneTimeCount = 10,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: NetworkFetch = client.network.fetch,
 ): Promise<void> {
   if (!client.presenceUrl) throw new Error("presenceUrl is required to publish prekeys");
+  if (client.network.mode === "private" && fetchImpl !== client.network.fetch)
+    throw new Error("Private prekey publication must use the client's network adapter");
   const signer = client.identitySigner();
-  const signPublic = signer.certificate?.deviceSigningPublicKey ?? signer.rootPublicKey;
+  const signPublic =
+    signer.chainId !== undefined
+      ? signer.certificate.deviceSigningPublicKey
+      : (signer.certificate?.deviceSigningPublicKey ?? signer.rootPublicKey);
   const material =
     client.persistentState?.prekeys() ?? createLocalPrekeys(client.crypto, signer.secretKey, oneTimeCount);
   // Keep the previous keys until presence holds the new bundle: a sender may

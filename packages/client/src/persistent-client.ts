@@ -5,22 +5,22 @@ import {
   type OutboundQueueItem,
   type MessageEnvelope,
   type MessagePayload,
+  type RecordedIdentityAuthority,
 } from "@nexnet/types";
-import { identityIdFromWallet, verifyDeviceCert, verifyDeliveryReceipt } from "@nexnet/protocol";
-import { publicKeyFromSecret } from "@nexnet/crypto";
+import { cdeEncode, identityIdFromWallet, verifyDeviceCert, verifyDeliveryReceipt } from "@nexnet/protocol";
+import { publicKeyFromSecret, sign } from "@nexnet/crypto";
 import { NexnetClient, type NexnetClientConfig } from "./client.js";
 import { createLocalPrekeys, exportBundle, type LocalPrekeyMaterial } from "./x3dh.js";
 import { serializeState, deserializeState, type RatchetState } from "./double-ratchet.js";
 import { publishBundle } from "./prekeys.js";
 
-export interface DeviceCredentials {
+export type DeviceCredentials = {
   identityId: Uint8Array;
   deviceId: Uint8Array;
-  rootPublicKey: Uint8Array;
   deviceSigningSecretKey: Uint8Array;
   deviceSigningPublicKey: Uint8Array;
   deviceCertificate: NonNullable<NexnetClientConfig["deviceCertificate"]>;
-}
+} & ({ rootPublicKey: Uint8Array; chainId?: never } | { chainId: string; rootPublicKey?: never });
 
 export interface StoredInboxMessage {
   envelope: MessageEnvelope;
@@ -50,7 +50,14 @@ export const DEFAULT_DEVICE_LIMITS: Readonly<DeviceResourceLimits> = Object.free
 
 export type PersistentClientConfig = Pick<
   NexnetClientConfig,
-  "crypto" | "codec" | "storagePath" | "relayUrl" | "presenceUrl" | "renewDeviceCertificate"
+  | "crypto"
+  | "codec"
+  | "storagePath"
+  | "relayUrl"
+  | "presenceUrl"
+  | "renewDeviceCertificate"
+  | "identityChain"
+  | "network"
 > & {
   /** Obtain from host secret storage. Never write beside device.db. */
   unlockKey: Uint8Array;
@@ -175,15 +182,15 @@ export class PersistentDmState implements OutboundQueueLike {
     });
   }
 
-  markDelivered(id: Uint8Array, proof?: unknown): void {
+  markDelivered(id: Uint8Array, proof?: unknown, authority?: RecordedIdentityAuthority): void {
     const verifiedAt = Date.now();
-    const receipt = verifyDeliveryReceipt(proof, this.credentials().identityId, verifiedAt);
+    const receipt = verifyDeliveryReceipt(proof, this.credentials().identityId, verifiedAt, authority);
     const name = `queue:${hex(id)}`;
     const item = this.read<OutboundQueueItem>(name);
     if (!receipt || !same(receipt.messageId, id) || !same(receipt.recipientIdentityId, item.recipientIdentityId))
       throw new Error("A verified device receipt v2 is required");
     this.store.transaction(() => {
-      this.write(`receipt:${hex(id)}`, { version: 2, proof, verifiedAt });
+      this.write(`receipt:${hex(id)}`, { version: 2, proof, verifiedAt, ...(authority ? { authority } : {}) });
       this.write(name, { ...item, deliveryState: "delivered" });
     });
   }
@@ -244,24 +251,78 @@ export function openPersistentClient(config: PersistentClientConfig): NexnetClie
   return recover(config);
 }
 
-function validateCredentials(credentials: DeviceCredentials): void {
-  const {
-    deviceCertificate: cert,
-    rootPublicKey,
-    deviceSigningSecretKey,
-    deviceSigningPublicKey,
-    identityId,
-    deviceId,
-  } = credentials;
+/** Reauthorize the same encrypted device without replacing its inbox, ratchets or pending sends. */
+export async function reauthorizePersistentClient(
+  config: PersistentClientConfig,
+  identityId: Uint8Array,
+  authorize: (
+    previous: DeviceCredentials["deviceCertificate"],
+    issuedAt: number,
+    sign: (message: Uint8Array) => Uint8Array,
+  ) => Promise<DeviceCredentials["deviceCertificate"]>,
+): Promise<NexnetClient> {
+  const store = DeviceStore.open(config.storagePath, config.unlockKey, config.crypto);
+  let credentials: DeviceCredentials | undefined;
+  try {
+    const state = new PersistentDmState(store, config);
+    const recovered = state.credentials();
+    credentials = recovered;
+    validateDeviceKeys(recovered);
+    if (
+      !config.identityChain ||
+      recovered.chainId !== config.identityChain.id ||
+      !same(recovered.identityId, identityId)
+    )
+      throw new Error("Recovered device belongs to a different identity or pinned chain");
+    const renew: NonNullable<NexnetClientConfig["renewDeviceCertificate"]> = async (previous, issuedAt) => {
+      const certificate = await authorize(previous, issuedAt, (message) =>
+        sign(recovered.deviceSigningSecretKey, message),
+      );
+      if (
+        !same(certificate.deviceEncryptionPublicKey, previous.deviceEncryptionPublicKey) ||
+        certificate.capabilities !== previous.capabilities
+      )
+        throw new Error("Reauthorization cannot replace this device's keys or capabilities");
+      validateCredentials({ ...recovered, deviceCertificate: certificate }, config);
+      return certificate;
+    };
+    const certificate = await renew(recovered.deviceCertificate, Date.now());
+    const current = { ...recovered, deviceCertificate: certificate };
+    state.write("credentials:v1", current);
+    return restoredClient({ ...config, renewDeviceCertificate: renew }, state, current);
+  } catch (error) {
+    store.close();
+    credentials?.deviceSigningSecretKey.fill(0);
+    throw error;
+  }
+}
+
+function validateDeviceKeys(credentials: DeviceCredentials): void {
+  const { deviceCertificate: cert, deviceSigningSecretKey, deviceSigningPublicKey, identityId, deviceId } = credentials;
   if (
-    !same(identityIdFromWallet(rootPublicKey), identityId) ||
     !same(cert.accountId, identityId) ||
     !same(cert.deviceId, deviceId) ||
     !same(cert.deviceSigningPublicKey, deviceSigningPublicKey) ||
-    !same(publicKeyFromSecret(deviceSigningSecretKey), deviceSigningPublicKey) ||
-    !verifyDeviceCert(cert, rootPublicKey)
+    !same(publicKeyFromSecret(deviceSigningSecretKey), deviceSigningPublicKey)
   )
     throw new Error("Invalid recovered device credentials");
+}
+
+function validateCredentials(credentials: DeviceCredentials, config: PersistentClientConfig): void {
+  validateDeviceKeys(credentials);
+  const { deviceCertificate: cert, identityId, deviceId } = credentials;
+  if (credentials.chainId !== undefined) {
+    const chain = config.identityChain;
+    const recorded = chain?.deviceCertificate(identityId, deviceId);
+    if (!chain || chain.id !== credentials.chainId || !recorded || !same(cdeEncode(recorded), cdeEncode(cert)))
+      throw new Error("Recovered device requires its current certificate from the pinned chain; sync before opening");
+  } else if (
+    config.identityChain ||
+    !same(identityIdFromWallet(credentials.rootPublicKey), identityId) ||
+    !verifyDeviceCert(cert, credentials.rootPublicKey)
+  ) {
+    throw new Error("Invalid recovered device authority");
+  }
 }
 
 function recover(config: PersistentClientConfig, initial?: DeviceCredentials): NexnetClient {
@@ -269,13 +330,13 @@ function recover(config: PersistentClientConfig, initial?: DeviceCredentials): N
   try {
     const state = new PersistentDmState(store, config);
     if (initial) {
-      validateCredentials(initial);
+      validateCredentials(initial, config);
       store.transaction(() => {
         // Select fields rather than serializing a caller's configuration (which may hold a root signer).
         state.write("credentials:v1", {
           identityId: initial.identityId,
           deviceId: initial.deviceId,
-          rootPublicKey: initial.rootPublicKey,
+          ...(initial.chainId !== undefined ? { chainId: initial.chainId } : { rootPublicKey: initial.rootPublicKey }),
           deviceSigningSecretKey: initial.deviceSigningSecretKey,
           deviceSigningPublicKey: initial.deviceSigningPublicKey,
           deviceCertificate: initial.deviceCertificate,
@@ -283,18 +344,25 @@ function recover(config: PersistentClientConfig, initial?: DeviceCredentials): N
         state.write("prekeys:v1", createLocalPrekeys(config.crypto, initial.deviceSigningSecretKey));
       });
     }
-    const credentials = state.credentials();
-    validateCredentials(credentials);
-    publishBundle(credentials.identityId, exportBundle(state.prekeys(), credentials.deviceSigningPublicKey));
-    return new NexnetClient({
-      ...config,
-      ...credentials,
-      signingSecretKey: credentials.deviceSigningSecretKey,
-      persistentState: state,
-    });
+    return restoredClient(config, state);
   } catch (error) {
     store.close();
     const detail = error instanceof Error ? error.message : "unknown recovery error";
     throw new Error(`Cannot recover device state: ${detail}`, { cause: error });
   }
+}
+
+function restoredClient(
+  config: PersistentClientConfig,
+  state: PersistentDmState,
+  credentials: DeviceCredentials = state.credentials(),
+): NexnetClient {
+  validateCredentials(credentials, config);
+  publishBundle(credentials.identityId, exportBundle(state.prekeys(), credentials.deviceSigningPublicKey));
+  return new NexnetClient({
+    ...config,
+    ...credentials,
+    signingSecretKey: credentials.deviceSigningSecretKey,
+    persistentState: state,
+  });
 }

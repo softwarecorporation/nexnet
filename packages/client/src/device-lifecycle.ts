@@ -1,5 +1,5 @@
 import type { DeviceCertificate } from "@nexnet/types";
-import { verifyDeviceCert } from "@nexnet/protocol";
+import { cdeEncode, verifyDeviceCert } from "@nexnet/protocol";
 import type { NexnetClient } from "./client.js";
 import { fetchBundle } from "./prekeys.js";
 import { publishBundleRemote } from "./prekey-network.js";
@@ -68,7 +68,12 @@ export class DeviceCertificateLifecycle {
     let stage = "device_certificate_renewal_failed";
     try {
       const previous = client.deviceCertificate;
-      if (!previous || !client.rootPublicKey || !client.deviceSigningSecretKey || !client.deviceSigningPublicKey) {
+      if (
+        !previous ||
+        (!client.identityChain && !client.rootPublicKey) ||
+        !client.deviceSigningSecretKey ||
+        !client.deviceSigningPublicKey
+      ) {
         throw new Error("certificate renewal requires certified device credentials and the principal public key");
       }
       if (previous.expiresAt - now <= RENEW_BEFORE_EXPIRY_MS) {
@@ -86,11 +91,18 @@ export class DeviceCertificateLifecycle {
           !Number.isSafeInteger(renewed.expiresAt) ||
           renewed.issuedAt > receivedAt ||
           renewed.expiresAt <= receivedAt ||
-          renewed.expiresAt - renewed.issuedAt > DEVICE_CERT_LIFETIME_MS ||
-          !verifyDeviceCert(renewed, client.rootPublicKey)
+          renewed.expiresAt - renewed.issuedAt > DEVICE_CERT_LIFETIME_MS
         ) {
           throw new Error("signer returned an invalid renewal or changed device authority");
         }
+        if (client.identityChain) {
+          const recorded = await client.identityChain.resolveDeviceCertificate(client.identityId, client.deviceId);
+          if (!recorded || !same(cdeEncode(recorded), cdeEncode(renewed)))
+            throw new Error("renewed certificate is not authorized by the pinned chain");
+        } else if (!client.rootPublicKey || !verifyDeviceCert(renewed, client.rootPublicKey)) {
+          throw new Error("signer returned an invalid renewal or changed device authority");
+        }
+        if (generation !== this.generation) throw new Error("certificate renewal cancelled by disconnect");
         client.setDeviceCredentials(renewed, client.deviceSigningSecretKey, client.deviceSigningPublicKey);
         this.needsPublish = true;
       }

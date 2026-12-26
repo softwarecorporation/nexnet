@@ -101,6 +101,8 @@ export class PeerManager {
   private unsub: Array<() => void> = [];
 
   constructor(opts: PeerManagerOptions) {
+    if (opts.client.network.mode === "private")
+      throw new Error("Direct peer connections are disabled during private routing");
     this.client = opts.client;
     this.createPc = opts.createPeerConnection;
     this.onMessage = opts.onMessage;

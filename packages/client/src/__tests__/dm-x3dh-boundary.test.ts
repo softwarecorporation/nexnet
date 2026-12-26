@@ -21,6 +21,7 @@ import {
 } from "../double-ratchet.js";
 import { clearPrekeyDirectory, fetchBundle, setupLocalPrekeys } from "../prekeys.js";
 import { setDirectTransport } from "../transport.js";
+import { directNetwork } from "../network.js";
 
 // All identities and keys are throwaway synthetic fixtures. The real noble
 // crypto provider is used; transports and message/session storage are in-memory.
@@ -47,6 +48,7 @@ function peer(fill: number) {
   const delivered: string[] = [];
   const outbound = OutboundQueue.open(":memory:");
   const client = {
+    network: directNetwork,
     identityId,
     deviceId,
     crypto,

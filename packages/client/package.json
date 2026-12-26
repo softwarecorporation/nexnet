@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@hpke/chacha20poly1305": "1.7.1",
+    "@nexnet/chain": "workspace:*",
     "@nexnet/crypto": "workspace:*",
     "@nexnet/protocol": "workspace:*",
     "@nexnet/storage": "workspace:*",
@@ -18,13 +19,16 @@
     "@noble/curves": "2.0.1",
     "@simplewebauthn/server": "13.2.2",
     "ts-mls": "1.6.2",
-    "werift": "0.23.0"
+    "werift": "0.23.0",
+    "zod": "3.25.76"
   },
   "devDependencies": {
+    "@nexnet/rooms": "workspace:*",
     "bun-types": "^1.4.2"
   },
   "exports": {
     ".": "./src/index.ts",
+    "./tor": "./src/tor-network.ts",
     "./local-sdk": "./src/local-sdk.ts",
     "./chain-stub": "./src/chain-stub.ts"
   }

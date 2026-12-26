@@ -83,7 +83,7 @@ async function senderCertificate(client: NexnetClient): Promise<DeviceCertificat
   ) {
     throw new Error("Invalid device certificate");
   }
-  if (client.rootPublicKey && verifyDeviceCert(cert, client.rootPublicKey)) {
+  if (!client.identityChain && client.rootPublicKey && verifyDeviceCert(cert, client.rootPublicKey)) {
     return cert;
   }
   const registered = await client.deviceCertificateResolver?.(client.identityId, client.deviceId);
@@ -172,12 +172,17 @@ function handleAuthorizedDirectMessage(
           ? exportBundle(client.persistentState.prekeys(), client.deviceSigningPublicKey!)
           : fetchBundle(client.identityId);
         if (client.presenceUrl && refreshed) {
-          void publishBundleRemote(client.presenceUrl, client.identityId, refreshed, client.identitySigner()).catch(
-            (error: unknown) =>
-              client.emit("error", {
-                type: "prekey_publish_failed",
-                message: error instanceof Error ? error.message : String(error),
-              }),
+          void publishBundleRemote(
+            client.presenceUrl,
+            client.identityId,
+            refreshed,
+            client.identitySigner(),
+            client.network.fetch,
+          ).catch((error: unknown) =>
+            client.emit("error", {
+              type: "prekey_publish_failed",
+              message: error instanceof Error ? error.message : String(error),
+            }),
           );
         }
       }
@@ -242,6 +247,8 @@ export async function sendDirectMessage(
   queue?: OutboundQueueLike,
   options: SendDirectMessageOptions = {},
 ): Promise<MessageId> {
+  if (options.directOnly && client.network.mode === "private")
+    throw new Error("Direct peer connections are disabled during private routing");
   if (client.persistentState && (queue || options.directOnly)) {
     throw new Error("Persistent DMs require the device's transactional outbox");
   }
@@ -280,7 +287,12 @@ export async function sendDirectMessage(
     client.presenceUrl
   ) {
     try {
-      await fetchBundleRemote(client.presenceUrl, recipientId);
+      await fetchBundleRemote(
+        client.presenceUrl,
+        recipientId,
+        client.network.fetch,
+        client.identityChain?.verifyIdentityAuthJson.bind(client.identityChain),
+      );
     } catch (error) {
       if (!fetchBundle(recipientId)) throw error;
     }
@@ -366,7 +378,7 @@ export async function sendDirectMessage(
   }
 
   // Prefer open WebRTC data channel (AD-20 style direct)
-  if (trySendDirect(recipientHex, encoded)) {
+  if (client.network.mode === "direct" && trySendDirect(recipientHex, encoded)) {
     return messageId;
   }
 
@@ -413,8 +425,9 @@ export function onDirectMessage(
         ciphertext: envelope.ciphertext,
       });
 
-      const rootPk =
-        getSenderRootPublicKey?.(envelope.senderIdentityId) ?? verifiedRootPublicKey(envelope.senderIdentityId);
+      const rootPk = client.identityChain
+        ? undefined
+        : (getSenderRootPublicKey?.(envelope.senderIdentityId) ?? verifiedRootPublicKey(envelope.senderIdentityId));
       const cert = envelope.senderCertificate;
       if (
         !cert ||
@@ -432,15 +445,16 @@ export function onDirectMessage(
       void (async () => {
         try {
           // Unknown sender: learn its root key from its signed prekey bundle.
-          if (!rootPk && client.presenceUrl) {
-            const fetchedRoot = await senderRootFromPresence(client.presenceUrl, envelope.senderIdentityId);
+          if (!client.identityChain && !rootPk && client.presenceUrl) {
+            const fetchedRoot = await senderRootFromPresence(client, client.presenceUrl, envelope.senderIdentityId);
             if (fetchedRoot && verifyDeviceCert(cert, fetchedRoot)) {
               handleAuthorizedDirectMessage(client, callback, envelope, bytes, preimage);
               return;
             }
           }
-          if (!resolveDeviceCertificate) return;
-          const registered = await resolveDeviceCertificate(envelope.senderIdentityId, envelope.senderDeviceId);
+          const registered = client.identityChain
+            ? await client.identityChain.resolveMessageCertificate(cert, envelope.createdAt)
+            : await resolveDeviceCertificate?.(envelope.senderIdentityId, envelope.senderDeviceId);
           if (registered && sameCertificate(cert, registered)) {
             handleAuthorizedDirectMessage(client, callback, envelope, bytes, preimage);
           }
@@ -452,18 +466,28 @@ export function onDirectMessage(
   });
 }
 
-const rootLookups = new Map<string, Promise<Uint8Array | undefined>>();
+const rootLookups = new WeakMap<NexnetClient, Map<string, Promise<Uint8Array | undefined>>>();
 
-/** One in-flight presence lookup per sender, so a burst of first messages fetches once. */
-function senderRootFromPresence(presenceUrl: string, senderId: IdentityId): Promise<Uint8Array | undefined> {
+/** Do not share an in-flight direct lookup with a privately routed client. */
+function senderRootFromPresence(
+  client: NexnetClient,
+  presenceUrl: string,
+  senderId: IdentityId,
+): Promise<Uint8Array | undefined> {
+  let lookups = rootLookups.get(client);
+  if (!lookups) {
+    lookups = new Map();
+    rootLookups.set(client, lookups);
+  }
+  const requests = lookups;
   const key = `${presenceUrl} ${Buffer.from(senderId).toString("hex")}`;
-  let lookup = rootLookups.get(key);
+  let lookup = requests.get(key);
   if (!lookup) {
-    lookup = fetchBundleRemote(presenceUrl, senderId)
+    lookup = fetchBundleRemote(presenceUrl, senderId, client.network.fetch)
       .then(() => verifiedRootPublicKey(senderId))
       .catch(() => undefined)
-      .finally(() => rootLookups.delete(key));
-    rootLookups.set(key, lookup);
+      .finally(() => requests.delete(key));
+    requests.set(key, lookup);
   }
   return lookup;
 }

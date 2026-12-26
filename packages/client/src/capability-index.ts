@@ -45,6 +45,7 @@ export class CapabilityIndex {
       const cert = proof.certificate;
       if (
         !pinned ||
+        !proof.rootPublicKey ||
         toHex(pinned) !== toHex(proof.rootPublicKey) ||
         !cert ||
         advertisement.issuedAt > now ||
