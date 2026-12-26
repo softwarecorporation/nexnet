@@ -176,7 +176,9 @@ the root wallet. Neither creates a root wallet in chain mode. OpenTUI reads
 public rooms from the chain. After a restart, it reopens the same local inbox
 and delivery queue with the unlock key from the host OS keychain. Signing in
 on a replacement device does not restore private messages.
-[Device-to-device history transfer](docs/multi-device.md) is still a design.
+With both devices unlocked, you can [transfer one selected DM conversation](docs/multi-device.md#transfer-one-dm-in-opentui)
+by comparing the codes and confirming on each device. Only retained text moves,
+without keys, pending sends or delivery receipts.
 
 The native reference client can route chain requests, encrypted messaging,
 and discovery through an externally operated local Tor HTTP tunnel. Private
