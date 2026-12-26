@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { generateSigningKeyPair } from "@nexnet/crypto";
 import {
   identityIdFromWallet,
@@ -13,18 +12,19 @@ import {
 } from "@nexnet/protocol";
 import { DevChainClient } from "../chain-stub.js";
 
-const inBinary = Bun.which("in");
-const source = readFileSync(join(import.meta.dir, "../../../../chain/nexnet_chain.in"), "utf8");
-const mainAt = source.indexOf("fn main() -> Int {");
+const inBinary = process.env.NEXNET_IN_BINARY ?? Bun.which("in");
+const source = readFileSync(join(import.meta.dir, "../../../../chain/rules.in"), "utf8");
+const mainAt = source.indexOf("fn chain_self_check() -> Int {");
+const workRoot = process.env.NEXNET_TEST_WORK_DIR ?? resolve(import.meta.dir, "../../../../.amp/in/orb-backup");
 
 function runIn(expression: string): number {
-  const dir = mkdtempSync(join(tmpdir(), "nexnet-in-"));
+  mkdirSync(workRoot, { recursive: true });
+  const dir = mkdtempSync(join(workRoot, "nexnet-in-"));
   try {
     const file = join(dir, "rule.in");
     writeFileSync(file, `${source.slice(0, mainAt)}fn main() -> Int {\n  return ${expression};\n}\n`);
-    const result = Bun.spawnSync([inBinary!, "execute", file]);
-    if (result.exitCode === 0) return 0;
-    const reported = /exited with status (\d+)/.exec(`${result.stdout}${result.stderr}`);
+    const result = Bun.spawnSync([inBinary!, "execute", "--verbose", file]);
+    const reported = /Execution completed with result: Int\((\d+)\)/.exec(`${result.stdout}${result.stderr}`);
     return reported ? Number(reported[1]) : -1;
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -4,6 +4,18 @@ The chain holds globally shared scarce or authoritative state.
 
 It must **not** contain private chat content.
 
+The current development implementation and its limits are documented in
+[`packages/chain`](../packages/chain/README.md). The reusable public-room
+library is in [`packages/rooms`](../packages/rooms/README.md). These packages
+include an experimental fixed-committee HotStuff service. They do not yet
+replace the gateway's development identity adapter or implement epochs and
+stake-ranked validator selection.
+
+`NexnetChain.lookupUsername` verifies a Merkle membership or absence proof
+against a signed development checkpoint or a three-chain committee finality
+proof. It does not need transaction history. The caller still pins genesis
+independently and decides whether the checkpoint timestamp is fresh enough.
+
 ## On-chain
 
 ```text
@@ -17,11 +29,16 @@ relay registrations
 validator set
 protocol treasury
 group_id -> creator (AD-23)
+signed public-room posts (including author identity and immutable text)
 ```
 
 State transition logic for these records is the chain app — implemented in
 `.in` (inauguration), verified by tests/vectors, exposed to clients over the
 chain API.
+
+Public posts follow the requested chain-backed messaging direction. Their
+contents are permanent and readable by anyone. Private messages, private
+group messages, and their attachments remain encrypted and off-chain.
 
 **AD-10:** `register_username` fails if the identity already owns a username.
 Transfers are disabled to prevent squatting and flipping.

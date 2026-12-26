@@ -4,8 +4,10 @@ Application logic for scarce public state. **No private chat content.**
 
 ## Status
 
-Pure transition rules in `nexnet_chain.in`. Maps/storage land when inauguration
-state primitives mature; executor may keep state off-language until then.
+Shared transition rules live in `rules.in`. `nexnet_chain.in` runs their
+self-check. `execute.in` supplies the transaction acceptance entrypoint used by
+the [single-validator and fixed-committee development nodes](../packages/chain/README.md).
+Public indexes and persistence remain in the TypeScript host.
 
 ## Rules encoded
 
@@ -35,6 +37,17 @@ state primitives mature; executor may keep state off-language until then.
 | 37   | revocation not signed by the wallet                               |
 | 38   | device certificate revoked (itself or its authorising credential) |
 | 39   | device certificate expired                                        |
+| 40   | revocation sequence too far ahead                                 |
+| 41   | transaction nonce is not next for this signer                     |
+| 42   | transaction time, account, or device lifetime is invalid          |
+| 43   | this action requires the root wallet                              |
+| 44   | public post body, permission, or rate limit is invalid            |
+| 45   | unknown chain action                                              |
+| 46   | device grant is revoked or certificate fields are invalid         |
+| 47   | relay key belongs to another operator or has no registration      |
+| 48   | relay metadata lacks consent from the relay signing key           |
+| 49   | passkey capacity reached (max 16 live credentials)                |
+| 50   | credential proof does not authorize this device transaction       |
 
 Constants:
 
@@ -51,13 +64,19 @@ in execute chain/nexnet_chain.in
 
 ## Client mirror
 
-`packages/client/src/chain-stub.ts` (`DevChainClient`) implements the same
-rules in TypeScript for local dev until the `.in` executor is wired.
+`packages/client/src/chain-stub.ts` (`DevChainClient`) remains the identity
+adapter used by the older gateway. The new chain node executes `.in` for
+identity registration, device grants and certificates, usernames, and public posts, but does not yet cover the older
+adapter's complete identity API.
+It also records group creators, relay registrations, and wallet-approved
+passkey and SSH credentials. Credential assertions authorize or renew devices
+through signed transactions without a central challenge database. Membership,
+private group names, and private messages stay off-chain.
 
 ## Parity with the development chain
 
 `packages/client/src/__tests__/chain-in-parity.test.ts` generates one-rule
-programs from `nexnet_chain.in`, runs them with `in execute`, and checks the
+programs from `rules.in`, runs them with `in execute`, and checks the
 exit status against what `DevChainClient` does for the same situation. The test
 is skipped when `in` is not installed.
 
@@ -69,9 +88,10 @@ is skipped when `in` is not installed.
 - **No Ed25519, BLAKE3 or CBOR in the language.** Signature checks, identity
   derivation and event verification stay in TypeScript, and the `.in` rules
   trust the flags the caller computes.
-- **No state persistence, networking or consensus host.** There is no validator
-  process, no chain endpoint and no light-client checkpoint format, so there is
-  nothing for a gateway to point `NEXNET_CHAIN_ENDPOINT` or
-  `NEXNET_CHAIN_CHECKPOINT` at. The gateway therefore runs only against the
-  in-memory `DevChainClient` and refuses `NEXNET_MODE=chain`.
-- Exit statuses carry one small integer, so a rule returns a code, not a value.
+- **No language-native persistence or networking.** The new TypeScript node
+  hosts the public SQLite ledger, signed blocks, HTTP API, and replay. It offers
+  single-validator mode and experimental fixed-committee HotStuff consensus.
+  The gateway still refuses `NEXNET_MODE=chain` because its complete identity
+  interface has not been connected to this node.
+- The host reads the integer execution result from `in execute --verbose`.
+  Rejection codes are not inferred from the operating system's exit status.
