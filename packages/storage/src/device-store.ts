@@ -128,6 +128,10 @@ export class DeviceStore {
     return this.db.transaction(operation).immediate();
   }
 
+  delete(name: string): void {
+    this.db.query("DELETE FROM device_state WHERE name = ?").run(name);
+  }
+
   close(): void {
     this.db.close();
     this.lock.close();

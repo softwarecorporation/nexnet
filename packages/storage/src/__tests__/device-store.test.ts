@@ -20,8 +20,8 @@ test("unlock is mandatory, authenticated, and never reinitializes an existing st
     const secret = new TextEncoder().encode("private-ratchet-secret-that-must-not-be-plaintext");
     store.put("secret", secret);
     store.close();
-    expect(readFileSync(`${dir}/device.db`).includes(secret)).toBe(false);
-    expect(readFileSync(`${dir}/device.db`).includes(key)).toBe(false);
+    expect(readFileSync(`${dir}/device.db`).includes(Buffer.from(secret))).toBe(false);
+    expect(readFileSync(`${dir}/device.db`).includes(Buffer.from(key))).toBe(false);
     expect(() => DeviceStore.open(dir, new Uint8Array(32).fill(78), cryptoProvider)).toThrow("wrong key");
     expect(() => DeviceStore.open(dir, key, cryptoProvider, true)).toThrow("Cannot unlock");
     store = DeviceStore.open(dir, key, cryptoProvider);
