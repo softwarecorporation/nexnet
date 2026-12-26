@@ -3,12 +3,13 @@
 Open-source peer-to-peer social chat network with blockchain-backed identity,
 scarce usernames, local-first history, and privacy-routed discovery.
 
-> **Status:** TypeScript monorepo plus a Rust terminal UI. Wallet-first
-> identity, wallet-authorised passkeys and SSH keys, an authenticated gateway
-> (`updates` and `public` channels), a Linux terminal agent and a browser
-> bridge work end to end against the in-memory development chain. The chain is
-> not a consensus chain yet; see [docs/gateway.md](docs/gateway.md) and
-> [chain/README.md](chain/README.md) for exactly what is missing.
+> **Status:** Local implementation, not a deployed production network. The
+> inauguration-backed chain supports signed public posts, usernames, wallet
+> identities, passkey and SSH credentials, and experimental fixed-committee
+> HotStuff finality. A reusable room widget, browser bridge, and chain-authorized
+> encrypted messaging clients use that chain. The older gateway still uses its
+> development identity adapter. See [the chain package](packages/chain/README.md)
+> and [the room library](packages/rooms/README.md) for implemented APIs and limits.
 
 Nexnet should feel like a modern mix of Usenet, IRC, peer-to-peer messaging,
 and social discovery — without a central message store.
@@ -98,6 +99,8 @@ nexnet/
     tui/                  # @nexnet/tui — OpenTUI + SolidJS terminal client
     gateway/              # @nexnet/gateway — authenticated updates + public chat
     agent/                # @nexnet/agent — terminal agent and browser bridge
+    chain/                # @nexnet/chain — inauguration execution, finality, verified client
+    rooms/                # @nexnet/rooms — standalone room library and embeddable widget
   terminal/               # nexnet-term — Crepuscularity terminal UI (Rust)
   workers/                # Cloudflare Workers
     relay/                # signalling, room gossip
@@ -158,14 +161,34 @@ Details: [`docs/mvp.md`](docs/mvp.md) · phases: [`docs/phases.md`](docs/phases.
 
 ## Status
 
-The TypeScript/Bun foundation is implemented: protocol types, reviewed crypto
-wrappers, CDE event signing, local encrypted storage, client flows, Workers,
-and a TUI all have tests. On top of it, wallet-first identity, wallet-authorised
-passkeys and SSH keys, the authenticated gateway, the Linux terminal agent, the
-browser bridge and the Rust terminal UI work end to end against the in-memory
-development chain. The chain application currently contains pure `.in`
-transition rules; a stateful chain executor, a real chain client and a deployed
-gateway remain to ship.
+The inauguration executor and verified chain client support public posts,
+usernames, wallet-approved credentials, device certificates, and public
+registries. Four-validator tests exercise the experimental fixed-committee
+network. Encrypted DMs and private groups use chain-recorded device authority
+while their content stays off-chain. Native device databases encrypt private
+history and sender-held delivery queues.
+
+The standalone `@nexnet/rooms` distribution includes a browser module, bundled
+TypeScript declarations, and an embeddable widget. The Rust terminal and its
+browser bridge support external-wallet chain sessions. The native agent and
+OpenTUI reference client sign in with an SSH credential previously approved by
+the root wallet. Neither creates a root wallet in chain mode. OpenTUI reads
+public rooms from the chain and restores its encrypted private inbox and
+sender-held delivery queue after a restart. Its local unlock key stays in the
+host OS keychain.
+
+The native reference client can route chain requests, encrypted messaging,
+and discovery through an externally operated local Tor HTTP tunnel. Private
+mode rejects direct peer connections, attachment transfers, and configurations
+that allow Bun to bypass the proxy. This is not the planned Nexnet-operated
+multi-hop relay network. See [native Tor routing](docs/terminal-agent.md#native-tor-routing).
+
+The original design is not complete. Epoch transitions, stake-ranked committees,
+staking, slashing, and production operations remain unimplemented. The older
+gateway still uses its development identity path.
+No production network or default trusted genesis is configured. Token supply
+and emission rules remain deferred under AD-13; this implementation defines
+neither. See [the chain package limits](packages/chain/README.md#not-implemented-by-this-package).
 
 ## License
 

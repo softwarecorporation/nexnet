@@ -18,6 +18,28 @@ jobs:
       - run: bun run lint
       - run: bun run typecheck
       - run: bun test
+  inauguration-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: softwarecorporation/inauguration
+          ref: 17ea8b8f580f8775677c3ba51ce408e1a58fa4b1
+          path: .compiler
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bun install --frozen-lockfile
+      - run: bun run --filter @nexnet/rooms verify:distribution
+      - run: cargo build --manifest-path .compiler/in-cli/Cargo.toml --locked --bin in
+      - run: |
+          export NEXNET_IN_BINARY="$GITHUB_WORKSPACE/.compiler/in-cli/target/debug/in"
+          export NEXNET_TEST_WORK_DIR="$RUNNER_TEMP/nexnet-chain-tests"
+          test -x "$NEXNET_IN_BINARY"
+          bun test packages/chain packages/rooms packages/agent/src/__tests__/chain-bridge.test.ts packages/agent/src/__tests__/node-chain.test.ts packages/client/src/__tests__/chain-in-parity.test.ts packages/client/src/__tests__/chain-messaging.test.ts packages/client/src/__tests__/private-network.test.ts packages/tui/src/chain-client.test.ts
   rust:
     runs-on: ubuntu-latest
     defaults:
