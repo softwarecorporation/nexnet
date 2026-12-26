@@ -40,11 +40,11 @@ export interface ChatMessage {
   senderName: string;
   text: string;
   createdAt: number;
-  /** Own DMs: the recipient's delivery receipt arrived. Own room posts: the relay accepted it. */
+  /** Own DMs require a stored recipient receipt. Chain room posts require verified inclusion. */
   delivered: boolean;
   /** An encrypted retry copy remains on this sender until a receipt arrives. */
   queued?: boolean;
-  /** Why an own message could not be sent; it was never delivered. */
+  /** The send failed or could not be confirmed. */
   error?: string;
   own: boolean;
 }
@@ -76,7 +76,7 @@ export function addMessage(peerHex: string, msg: ChatMessage) {
       ...prev,
       {
         peerHex,
-        peerName: msg.senderName,
+        peerName: msg.own ? peerHex.slice(0, 12) : msg.senderName,
         messages: [msg],
         lastActivity: msg.createdAt,
         online: false,

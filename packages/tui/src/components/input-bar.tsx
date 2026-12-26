@@ -1,25 +1,28 @@
-import { createSignal, onMount } from "solid-js";
+import type { InputRenderable } from "@opentui/core";
 import { theme } from "../theme";
 
 export function InputBar(props: { onSend: (text: string) => void; placeholder?: string }) {
-  let inputRef: any;
+  let inputRef: InputRenderable;
 
   function handleSend(value: string) {
     const text = value.trim();
     if (!text) return;
     props.onSend(text);
-    // Clear input after send
-    if (inputRef) inputRef.value = "";
+    inputRef.value = "";
   }
 
   return (
     <box flexDirection="row" alignItems="center" backgroundColor={theme.inputBg} paddingLeft={1} paddingRight={1}>
-      <text fg={theme.accent}>{">"} </text>
+      <text fg={theme.accent} flexShrink={0}>
+        {">"}{" "}
+      </text>
       <input
-        ref={inputRef}
+        ref={(input) => (inputRef = input)}
         placeholder={props.placeholder ?? "type a message…"}
         on:enter={handleSend}
-        width={80}
+        focused
+        flexGrow={1}
+        minWidth={0}
         backgroundColor={theme.inputBg}
         focusedBackgroundColor={theme.inputFocused}
         textColor={theme.text}

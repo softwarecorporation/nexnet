@@ -197,10 +197,19 @@ defaults isolate each identity, chain, and directory. There is no environment
 variable or plaintext-file fallback for the unlock key. A host without an
 unlocked OS keychain cannot open private history.
 
-Public rooms `general` and `dev` read verified chain history. Sending waits for
-verified inclusion before the client marks a post delivered. The client polls
-for other posts every five seconds. Private DMs and their receipts use the
-chain-authorized encrypted messaging client, not public transactions.
+Open a room or DM, type a message, and press **Enter** to send it.
+In `general` and `dev`, a check mark means the client verified the exact post
+in public chain history. The client polls for new posts every five seconds.
+If the connection drops before a reply arrives, the client checks history
+without reposting. If history is unavailable, check the room before retrying.
+To retry a rejected post, enter the same text in the same room. This replaces
+the local error row. Unconfirmed drafts do not survive sign-out.
+
+Private DMs and their receipts stay off the public chain. **Queued on this
+device** means the sender still holds a retry copy. A check mark on your DM
+means your device verified and saved the recipient's delivery receipt. It
+does not mean the recipient read the message.
+
 The encrypted local database retains received messages, sent text, delivery
 receipts, and pending encrypted envelopes. Sent text commits in the same
 transaction as its delivery obligation. After a restart, sign in with the same

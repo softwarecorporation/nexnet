@@ -115,8 +115,8 @@ export class NexnetChain {
     this.head = { height: 0, id: this.id };
   }
 
-  private async request(path: string, tx?: Transaction): Promise<unknown> {
-    const response = await this.fetch(`${this.url}${path}`, {
+  private fetchResponse(path: string, tx?: Transaction): Promise<Response> {
+    return this.fetch(`${this.url}${path}`, {
       method: tx ? "POST" : "GET",
       credentials: "omit",
       redirect: "error",
@@ -124,6 +124,13 @@ export class NexnetChain {
       body: tx ? JSON.stringify(tx) : undefined,
       signal: AbortSignal.timeout(20_000),
     });
+  }
+
+  private async request(path: string): Promise<unknown> {
+    return this.readResponse(await this.fetchResponse(path));
+  }
+
+  private async readResponse(response: Response): Promise<unknown> {
     const length = Number(response.headers.get("content-length"));
     if (length > 2_000_000) throw new Error("Chain response too large");
     const reader = response.body?.getReader();
@@ -330,24 +337,38 @@ export class NexnetChain {
   async submit(input: Transaction): Promise<ChainInclusion> {
     const tx = transactionSchema.parse(input);
     if (tx.command.chainId !== this.id) throw new Error("Transaction is for another chain");
+    const id = transactionId(tx);
+    const inclusion = () => this.blocks.findLast((block) => transactionId(block.transaction) === id);
+    let response: Response;
+    try {
+      response = await this.fetchResponse(`/v${this.genesis.version}/chain/transactions`, tx);
+    } catch (error) {
+      // A room post can commit before the reply is lost. A poll already in flight can predate that commit.
+      if (tx.command.action.type !== "room.post" || error instanceof ChainRequestError) throw error;
+      if (this.syncing) await this.syncing;
+      await this.sync();
+      const included = inclusion();
+      if (!included) throw error;
+      return included;
+    }
+    const reply = await this.readResponse(response);
     if (this.genesis.version === 2) {
-      const id = transactionId(tx);
-      const result = z.object({ id: z.string() }).parse(await this.request("/v2/chain/transactions", tx));
+      const result = z.object({ id: z.string() }).parse(reply);
       if (result.id !== id) throw new Error("Endpoint acknowledged another transaction");
       const deadline = Date.now() + 30_000;
       do {
         await this.sync();
-        const included = this.blocks.find((block) => transactionId(block.transaction) === id);
+        const included = inclusion();
         if (included) return included;
         await new Promise((resolve) => setTimeout(resolve, 200));
       } while (Date.now() < deadline);
       throw new Error("Transaction queued but not finalized; retry the same signed transaction");
     }
-    const result = z.object({ block: blockSchema }).parse(await this.request("/v1/chain/transactions", tx));
+    const result = z.object({ block: blockSchema }).parse(reply);
     await this.sync();
     if (this.blocks.length < result.block.height) await this.sync();
     const accepted = this.blocks[result.block.height - 1];
-    if (!accepted || accepted.id !== result.block.id || transactionId(accepted.transaction) !== transactionId(tx))
+    if (!accepted || accepted.id !== result.block.id || transactionId(accepted.transaction) !== id)
       throw new Error("Submission was not included in the verified chain");
     return accepted;
   }

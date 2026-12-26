@@ -30,9 +30,11 @@ Encrypted outbound may remain in local history after delivery.
 
 **Sender device must be online** for undelivered messages to deliver.
 
-The TypeScript client persists every non-direct-only DM in
-`<storagePath>/outbound.db` before attempting transmission, including when the
-relay socket is online. Reuse that storage path and identity after restart.
+The TypeScript client saves every DM that permits retries before the first
+send attempt, even when the relay is online. The persistent client stores the
+queue in `<storagePath>/device.db` alongside the inbox and receipts. Clients
+without a persistent device store use `<storagePath>/outbound.db` for the queue.
+Reuse the same storage path and identity after restart.
 Retries resume on authentication, authenticated relay presence events, and the
 30-minute poll; there is no silent retry-count cutoff. A socket write does not
 remove the obligation: only a signature-verified recipient receipt does.

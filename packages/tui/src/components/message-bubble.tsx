@@ -7,7 +7,7 @@ export function MessageBubble(props: { message: ChatMessage }) {
 
   return (
     <box flexDirection="column" paddingLeft={1} paddingRight={1} paddingTop={0} paddingBottom={0}>
-      <box flexDirection="row" justifyContent="space-between">
+      <box flexDirection="row" justifyContent="space-between" flexWrap="wrap" columnGap={1}>
         <text fg={m().own ? theme.accent : theme.success} attributes={createTextAttributes({ bold: true })}>
           {`${m().senderName} ${formatTime(m().createdAt)}`}
         </text>

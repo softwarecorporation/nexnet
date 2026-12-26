@@ -35,6 +35,49 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 describe.skipIf(!binary)("chain-backed reference client", () => {
+  // Isolate the inert authority and relay from the signed suite. Each process reopens the same disposable stores.
+  function offline(...steps: string[]) {
+    const work = process.env.NEXNET_TEST_WORK_DIR ?? resolve(import.meta.dir, "../../../../chain-tests");
+    mkdirSync(work, { recursive: true });
+    const directory = mkdtempSync(join(work, "app-delivery-"));
+    try {
+      for (const step of steps) {
+        const child = Bun.spawnSync(
+          [
+            process.execPath,
+            "--no-install",
+            "--no-env-file",
+            "--preload",
+            Bun.resolveSync("@opentui/solid/preload", import.meta.dir),
+            join(import.meta.dir, "fixtures/offline-delivery.ts"),
+            step,
+            directory,
+          ],
+          {
+            env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, NEXNET_IN_BINARY: binary! },
+            timeout: 30_000,
+          },
+        );
+        if (child.exitCode !== 0 || child.stdout.toString().trim() !== `completed ${step}`)
+          throw new Error(`${step} did not finish (exit ${child.exitCode}): ${child.stderr.toString()}`);
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  test("offline app delivery: public room routing and the private outbox survive two restarts", () => {
+    offline("queue", "deliver", "restart");
+  }, 90_000);
+
+  test("offline app delivery: rejected posts require an explicit retry", () => offline("reject"), 30_000);
+  test(
+    "offline app delivery: a lost response is reconciled against the exact included post",
+    () => offline("lost"),
+    30_000,
+  );
+  test("offline app delivery: an invalid response or history cannot confirm a post", () => offline("invalid"), 30_000);
+
   test("approved SSH sign-in, finalized public rooms, encrypted DMs, reconnect and revocation", async () => {
     const work = process.env.NEXNET_TEST_WORK_DIR ?? resolve(import.meta.dir, "../../../../chain-tests");
     mkdirSync(work, { recursive: true });

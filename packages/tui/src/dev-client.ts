@@ -625,8 +625,15 @@ export function sendDevRoomMessage(roomId: string, text: string): Promise<ChatMe
   if (active.identityChain) {
     const name = chainRooms.get(roomId);
     if (!session || !name) throw new Error("Reconnect to this chain room before posting");
+    // Re-entering a failed draft in this room replaces its local error, never an in-flight or confirmed post.
+    const retry = [...pendingPosts.values()].findLast(
+      (pending) => pending.roomId === roomId && pending.message.error !== undefined && pending.message.text === text,
+    );
+    if (retry) {
+      pendingPosts.delete(retry.message.id);
+      updateRoomMessage(roomId, retry.message.id, { ...msg, error: undefined });
+    } else addRoomMessage(roomId, msg);
     pendingPosts.set(msg.id, { roomId, message: msg });
-    addRoomMessage(roomId, msg);
     return session.post(name, text).then(
       (post) => {
         if (checkSession(active)) {
