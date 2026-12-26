@@ -6,6 +6,7 @@ import { RoomViewScreen } from "./screens/room-view";
 import { DiscoverScreen } from "./screens/discover";
 import { ProfileScreen } from "./screens/profile";
 import { RandomMatchScreen } from "./screens/random-match";
+import { HistoryScreen } from "./screens/history";
 import { theme } from "./theme";
 
 export function App() {
@@ -23,6 +24,8 @@ export function App() {
         return <ProfileScreen />;
       case "randomMatch":
         return <RandomMatchScreen />;
+      case "history":
+        return <HistoryScreen />;
       default:
         return <LoginScreen />;
     }

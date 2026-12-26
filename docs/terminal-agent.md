@@ -231,10 +231,13 @@ Sign-out cannot recall a message that has already left the device.
 
 **A replacement device starts with no private history.** Signing in with the
 same identity does not copy the inbox or delivery queue to a new directory.
-[Device-to-device transfer](multi-device.md) is not implemented. The approved
-SSH key can renew access to the original device after its certificate expires,
-but it cannot replace a lost database or unlock key. A wrong key, mismatched
-identity, or incomplete outbox stops sign-in without replacing the store.
+With both devices open, press `h` on the chat list to [transfer one DM](multi-device.md#transfer-one-dm-in-opentui).
+Review and approve the export and restore separately. A **transferred** label
+identifies a display copy without a local delivery receipt. Pending sends
+remain on the original device. The approved SSH key can renew access to the
+original device after its certificate expires, but it cannot replace a lost
+database or unlock key. A wrong key, mismatched identity, or incomplete outbox
+stops sign-in without replacing the store.
 
 Public history reloads from the chain. Username and credential management still
 require an external-wallet host. With neither chain setting present, the

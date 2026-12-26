@@ -93,8 +93,9 @@ Means: **at least one currently authenticated online recipient device has
 stored the message locally.**
 
 AD-7 limits sender fanout to devices with live presence. A receipt does not
-mean the recipient's other devices have a copy. [History sync between those
-devices](multi-device.md) is not implemented.
+mean the recipient's other devices have a copy. OpenTUI can [transfer a
+selected DM](multi-device.md#transfer-one-dm-in-opentui) manually. A transferred
+copy never produces a delivery receipt. Automatic device sync is still planned.
 
 Does **not** mean opened, read, accepted for execution or completed. It is a
 certified device's signed storage assertion, not independent proof of its disk.

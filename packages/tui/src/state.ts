@@ -2,7 +2,7 @@ import { createSignal } from "solid-js";
 
 // ── Screen routing ──────────────────────────────────────────────────
 
-export type Screen = "login" | "chatList" | "dm" | "room" | "discover" | "profile" | "randomMatch";
+export type Screen = "login" | "chatList" | "dm" | "room" | "discover" | "profile" | "randomMatch" | "history";
 
 const [screen, setScreen] = createSignal<Screen>("login");
 export { screen };
@@ -42,6 +42,8 @@ export interface ChatMessage {
   createdAt: number;
   /** Own DMs require a stored recipient receipt. Chain room posts require verified inclusion. */
   delivered: boolean;
+  /** Display copy from another device. No local proof of delivery. */
+  transferred?: true;
   /** An encrypted retry copy remains on this sender until a receipt arrives. */
   queued?: boolean;
   /** The send failed or could not be confirmed. */
@@ -60,15 +62,26 @@ export interface Conversation {
 const [conversations, setConversations] = createSignal<Conversation[]>([]);
 export { conversations, setConversations };
 
+// Tied copies have no arrival order on this device. Keep the local message as the latest preview.
+export function compareHistory(a: ChatMessage, b: ChatMessage): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+  if (a.transferred !== b.transferred) return a.transferred ? -1 : 1;
+  return a.transferred ? a.id.localeCompare(b.id) : 0;
+}
+
 export function addMessage(peerHex: string, msg: ChatMessage) {
   setConversations((prev) => {
     const idx = prev.findIndex((c) => c.peerHex === peerHex);
     if (idx >= 0) {
       const updated = [...prev];
+      const messages = updated[idx].messages.filter((m) => !m.transferred || m.id !== msg.id);
+      const replacesCopy = messages.length !== updated[idx].messages.length;
+      messages.push(msg);
+      if (msg.transferred || replacesCopy) messages.sort(compareHistory);
       updated[idx] = {
         ...updated[idx],
-        messages: [...updated[idx].messages, msg],
-        lastActivity: msg.createdAt,
+        messages,
+        lastActivity: messages.at(-1)!.createdAt,
       };
       return updated.sort((a, b) => b.lastActivity - a.lastActivity);
     }

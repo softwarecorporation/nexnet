@@ -33,6 +33,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CborCdeCodec, DeviceCertificate, OutboundQueueItem } from "@nexnet/types";
 import { referenceDeviceStorage } from "./device-storage";
+import { receiveHistory, reviewExport, transferredMessages } from "./history-transfer";
 
 import {
   identity,
@@ -41,6 +42,7 @@ import {
   setConnProblem,
   setRoutingMode,
   addMessage,
+  compareHistory,
   addRoomMessage,
   updateMessage,
   updateRoomMessage,
@@ -515,7 +517,7 @@ function restorePrivateHistory(active: NexnetClient): void {
   const state = active.persistentState!;
   awaitingReceipt.clear();
   setConversations([]);
-  const messages: { peerHex: string; message: ChatMessage }[] = [];
+  const messages = transferredMessages(active);
   for (const { envelope, payload, contentExpired } of active.inbox()) {
     const peerHex = hexEncode(envelope.senderIdentityId);
     messages.push({
@@ -539,8 +541,21 @@ function restorePrivateHistory(active: NexnetClient): void {
     messages.push({ ...saved, message: { ...saved.message, delivered, queued: !delivered } });
     if (!delivered) awaitingReceipt.set(messageId, { peerHex: saved.peerHex, id: saved.message.id });
   }
-  messages.sort((a, b) => a.message.createdAt - b.message.createdAt);
+  messages.sort((a, b) => compareHistory(a.message, b.message));
   for (const { peerHex, message } of messages) addMessage(peerHex, message);
+}
+
+function historyClient() {
+  if (!client?.identityChain || !client.persistentState || !checkSession(client)) throw new Error(accessEnded);
+  return client;
+}
+
+export function requestDevHistory() {
+  return receiveHistory(historyClient());
+}
+
+export function reviewDevExport(peerHex: string) {
+  return reviewExport(historyClient(), peerHex);
 }
 
 export function sendDevMessage(recipientHex: string, text: string): Promise<ChatMessage> {

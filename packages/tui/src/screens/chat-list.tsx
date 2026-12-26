@@ -1,7 +1,16 @@
 import { createSignal, For, Show } from "solid-js";
 import { useKeyboard } from "@opentui/solid";
 import { createTextAttributes } from "@opentui/core";
-import { conversations, rooms, setActivePeer, setActiveRoom, navigate, type Conversation, type Room } from "../state";
+import {
+  conversations,
+  identity,
+  rooms,
+  setActivePeer,
+  setActiveRoom,
+  navigate,
+  type Conversation,
+  type Room,
+} from "../state";
 import { theme, formatTime, truncate } from "../theme";
 import { StatusBar } from "../components/status-bar";
 import { disconnectDev } from "../dev-client";
@@ -36,6 +45,13 @@ export function ChatListScreen() {
       return;
     }
     const items = selectableItems();
+    if (key.name === "h" && identity()?.kind === "chain") {
+      key.preventDefault();
+      const item = items[selected()];
+      setActivePeer(item?.kind === "dm" ? item.conv.peerHex : null);
+      navigate("history");
+      return;
+    }
     if (items.length === 0) return;
 
     if (key.name === "up") setSelected((i) => Math.max(0, i - 1));
@@ -61,6 +77,9 @@ export function ChatListScreen() {
         </text>
         <text fg={theme.textDim}>n discover · p profile · o sign out</text>
         <text fg={theme.textDim}>r private random match</text>
+        <Show when={identity()?.kind === "chain"}>
+          <text fg={theme.textDim}>h transfer DM history</text>
+        </Show>
         <text fg={theme.textDim}>Up/down choose · Enter opens</text>
       </box>
 

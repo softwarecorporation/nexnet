@@ -45,9 +45,20 @@ conditions creates an empty replacement store or enables plaintext fallback.
 state. Encryption does not protect a running process, hide database size or
 record names, provide revocation, or detect rollback to an older complete
 database snapshot. Do not restore old ratchet snapshots and resume the same
-device: restoring old key state can reuse keys. Backups and rollback-safe
-recovery are not implemented. Losing the unlock key loses access to the
-stored history and device keys; a wallet does not decrypt this database.
+device: restoring old key state can reuse keys. Losing the unlock key loses
+access to the stored history and device keys. A wallet does not decrypt this
+database. There is no full-device backup or rollback-safe database restore.
+
+The [OpenTUI history transfer](multi-device.md#transfer-one-dm-in-opentui)
+writes display copies under `tui:history:v1:<message-id>` in one transaction.
+Each encrypted value binds the chain, account and peer to the message. The
+record name reveals the message ID. A repeated identical copy adds nothing.
+A conflicting copy aborts the import. Local inbox records, expiry tombstones
+and outbox records take priority. For equal timestamps, the client orders
+copies by message ID before local messages, including after a restart.
+The client drops expired or superseded copies when it reopens the store.
+This does not schedule secure erasure.
+Import never installs credentials, ratchets, prekeys, receipts or retry work.
 
 ### Recovery API and transaction boundaries
 
