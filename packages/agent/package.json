@@ -3,6 +3,12 @@
   "version": "0.0.1",
   "type": "module",
   "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./chain": "./src/chain.ts",
+    "./node-chain": "./src/node-chain.ts",
+    "./browser-chain": "./src/browser-chain.ts"
+  },
   "bin": {
     "nexnet-agent": "src/main.ts"
   },
@@ -10,13 +16,17 @@
     "start": "bun run src/main.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit -p tsconfig.json",
-    "build:browser": "bun build src/browser.ts --target browser --format esm --minify --outfile dist/nexnet-bridge.js"
+    "build:browser": "bun build src/browser.ts --target browser --format esm --minify --outfile dist/nexnet-bridge.js",
+    "build:chain-browser": "bun build src/browser-chain.ts --target browser --format esm --minify --outfile dist/nexnet-chain-bridge.js"
   },
   "dependencies": {
+    "@nexnet/chain": "workspace:*",
     "@nexnet/crypto": "workspace:*",
     "@nexnet/protocol": "workspace:*",
+    "@nexnet/rooms": "workspace:*",
     "@nexnet/types": "workspace:*",
-    "cbor2": "^1.7.0"
+    "cbor2": "^1.7.0",
+    "zod": "3.25.76"
   },
   "devDependencies": {
     "@nexnet/client": "workspace:*",

@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { readFileSync } from "node:fs";
+import { chainFromEnv } from "@nexnet/chain";
 import {
   identityIdFromWallet,
   parseSshPublicKey,
@@ -15,16 +16,32 @@ import { GatewayApi } from "./api.js";
 import { AgentError } from "./errors.js";
 import { createNodePlatform, defaultWalletPath, FileWalletStore, locateSshKey } from "./node-platform.js";
 import { serveStdio } from "./stdio.js";
+import { serveChainStdio } from "./node-chain.js";
 
 const USAGE = `nexnet-agent [serve]            speak the terminal protocol on stdin/stdout
 nexnet-agent identity           show the local identity
 nexnet-agent ssh-link [PUBKEY]  authorise an ssh key with this wallet
 nexnet-agent revoke device|ssh|passkey ID
 
-NEXNET_GATEWAY_URL selects the gateway; NEXNET_WALLET the wallet file; NEXNET_SSH_KEY the ssh key.`;
+NEXNET_GATEWAY_URL selects the development gateway; NEXNET_WALLET the development wallet file.
+Set NEXNET_CHAIN_ENDPOINT and independently pinned NEXNET_CHAIN_GENESIS for chain mode.
+Chain sign-in uses NEXNET_IDENTITY (full hex ID) and a wallet-approved NEXNET_SSH_KEY.`;
 
 async function main(argv: string[]): Promise<number> {
   const [command = "serve", ...rest] = argv;
+  const chain = chainFromEnv({
+    NEXNET_CHAIN_ENDPOINT: process.env.NEXNET_CHAIN_ENDPOINT,
+    NEXNET_CHAIN_GENESIS: process.env.NEXNET_CHAIN_GENESIS,
+  });
+  if (chain) {
+    if (command !== "serve")
+      throw new AgentError(
+        "invalid",
+        "Chain mode supports serve; approve credentials and root changes through your external wallet",
+      );
+    await serveChainStdio(chain);
+    return 0;
+  }
   const gatewayUrl = process.env.NEXNET_GATEWAY_URL ?? null;
   const store = new FileWalletStore(defaultWalletPath());
   if (command === "serve") {

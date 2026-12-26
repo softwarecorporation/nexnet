@@ -18,10 +18,13 @@
         "nexnet-agent": "src/main.ts",
       },
       "dependencies": {
+        "@nexnet/chain": "workspace:*",
         "@nexnet/crypto": "workspace:*",
         "@nexnet/protocol": "workspace:*",
+        "@nexnet/rooms": "workspace:*",
         "@nexnet/types": "workspace:*",
         "cbor2": "^1.7.0",
+        "zod": "3.25.76",
       },
       "devDependencies": {
         "@nexnet/client": "workspace:*",
