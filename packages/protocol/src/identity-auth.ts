@@ -1,13 +1,13 @@
 /**
  * Proof of possession for identity-scoped service operations.
  *
- * An identity id is `identityIdFromWallet(rootPublicKey)`, so a proof is
- * self-certifying: it carries the root public key and a signature by either
- * the root key itself or a device key with a root-signed certificate. Relays
- * and services verify a proof against the operation, the claimed identity and
- * the exact request fields before acting on that identity's behalf.
+ * Native proofs carry a root public key and a signature by that key or a
+ * root-certified device. Chain proofs require independently resolved device
+ * authority from the pinned network. Both bind the operation, claimed identity,
+ * and exact request fields before a service acts on that identity's behalf.
  */
-import type { DeviceCertificate, IdentityId, PublicKey, Signature } from "@nexnet/types";
+import type { DeviceCertificate, IdentityId, PublicKey, Signature, RecordedIdentityAuthority } from "@nexnet/types";
+export type { RecordedIdentityAuthority } from "@nexnet/types";
 import { sign, verify } from "@nexnet/crypto";
 import { cdeEncode } from "./cde.js";
 import { identityIdFromWallet } from "./credentials.js";
@@ -19,30 +19,31 @@ const IDENTITY_AUTH_DOMAIN = "nexnet identity auth v1";
 /** Maximum clock skew accepted for a signed request's `issuedAt`. */
 export const IDENTITY_AUTH_MAX_SKEW_MS = 5 * 60_000;
 
-export interface IdentityProof {
-  rootPublicKey: PublicKey;
-  /** Present when a device key, not the root key, produced the signature. */
-  certificate?: DeviceCertificate;
-  signature: Signature;
-}
+type IdentityAuthority =
+  | { rootPublicKey: PublicKey; chainId?: never; certificate?: DeviceCertificate }
+  | { chainId: string; rootPublicKey?: never; certificate: DeviceCertificate };
 
-export interface IdentitySigner {
-  rootPublicKey: PublicKey;
-  /** Root secret key, or the device secret key when `certificate` is set. */
-  secretKey: Uint8Array;
-  certificate?: DeviceCertificate;
-}
-
-export interface IdentityProofJson {
-  rootPublicKey: string;
+export type IdentityProof = IdentityAuthority & { signature: Signature };
+/** A chain-authorized signer holds only a device key, never the external wallet key. */
+export type IdentitySigner = IdentityAuthority & { secretKey: Uint8Array };
+export type IdentityProofJson = {
+  rootPublicKey?: string;
+  chainId?: string;
   certificate?: ReturnType<typeof certificateToJson>;
   signature: string;
-}
+};
 
 export interface VerifiedIdentity {
   /** Device id from the certificate; null for a root-key signature. */
   deviceId: Uint8Array | null;
 }
+
+export type IdentityAuthVerifier = (
+  body: Record<string, unknown>,
+  operation: string,
+  identityHex: unknown,
+  now?: number,
+) => VerifiedIdentity | null | Promise<VerifiedIdentity | null>;
 
 export function identityAuthPreimage(operation: string, identityId: IdentityId, fields: unknown): Uint8Array {
   return cdeEncode({ domain: IDENTITY_AUTH_DOMAIN, operation, identityId, fields });
@@ -54,6 +55,16 @@ export function signIdentityAuth(
   identityId: IdentityId,
   fields: unknown,
 ): IdentityProof {
+  if (signer.chainId !== undefined) {
+    return {
+      chainId: signer.chainId,
+      certificate: signer.certificate,
+      signature: sign(
+        signer.secretKey,
+        identityAuthPreimage(operation, identityId, { chainId: signer.chainId, fields }),
+      ),
+    };
+  }
   return {
     rootPublicKey: signer.rootPublicKey,
     ...(signer.certificate ? { certificate: signer.certificate } : {}),
@@ -76,8 +87,27 @@ export function verifyIdentityAuth(
   identityId: IdentityId,
   fields: unknown,
   now: number = Date.now(),
+  recorded?: RecordedIdentityAuthority,
 ): VerifiedIdentity | null {
   try {
+    if (proof.chainId !== undefined) {
+      const cert = proof.certificate;
+      if (
+        !recorded ||
+        proof.chainId !== recorded.chainId ||
+        !sameBytes(cdeEncode(cert), cdeEncode(recorded.certificate)) ||
+        !sameBytes(cert.accountId, identityId) ||
+        cert.issuedAt > now ||
+        cert.expiresAt <= now ||
+        !verify(
+          cert.deviceSigningPublicKey,
+          identityAuthPreimage(operation, identityId, { chainId: proof.chainId, fields }),
+          proof.signature,
+        )
+      )
+        return null;
+      return { deviceId: cert.deviceId };
+    }
     if (identityId.length !== 32 || !sameBytes(identityIdFromWallet(proof.rootPublicKey), identityId)) return null;
     let signingKey = proof.rootPublicKey;
     let deviceId: Uint8Array | null = null;
@@ -106,7 +136,7 @@ export function isFreshIssuedAt(issuedAt: unknown, now: number = Date.now()): is
 
 export function identityProofToJson(proof: IdentityProof): IdentityProofJson {
   return {
-    rootPublicKey: toHex(proof.rootPublicKey),
+    ...(proof.chainId !== undefined ? { chainId: proof.chainId } : { rootPublicKey: toHex(proof.rootPublicKey) }),
     ...(proof.certificate ? { certificate: certificateToJson(proof.certificate) } : {}),
     signature: toBase64Url(proof.signature),
   };
@@ -122,8 +152,9 @@ function intField(value: unknown, field: string): number {
   return value;
 }
 
-function signatureField(value: unknown, field: string): Uint8Array {
-  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{86}$/.test(value)) throw new Error(`Invalid ${field}`);
+function signatureField(value: unknown, field: string, chainCertificate = false): Uint8Array {
+  if (typeof value !== "string" || !(chainCertificate ? /^[A-Za-z0-9_-]{86,87}$/ : /^[A-Za-z0-9_-]{86}$/).test(value))
+    throw new Error(`Invalid ${field}`);
   return fromBase64Url(value);
 }
 
@@ -131,14 +162,11 @@ function signatureField(value: unknown, field: string): Uint8Array {
 export function identityProofFromJson(value: unknown): IdentityProof {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Invalid auth");
   const input = value as Record<string, unknown>;
-  const proof: IdentityProof = {
-    rootPublicKey: hexField(input.rootPublicKey, 32, "auth.rootPublicKey"),
-    signature: signatureField(input.signature, "auth.signature"),
-  };
+  let certificate: DeviceCertificate | undefined;
   if (input.certificate !== undefined) {
     if (typeof input.certificate !== "object" || input.certificate === null) throw new Error("Invalid certificate");
     const cert = input.certificate as Record<string, unknown>;
-    proof.certificate = {
+    certificate = {
       accountId: hexField(cert.accountId, 32, "certificate.accountId"),
       deviceId: hexField(cert.deviceId, 32, "certificate.deviceId"),
       deviceSigningPublicKey: hexField(cert.deviceSigningPublicKey, 32, "certificate.deviceSigningPublicKey"),
@@ -146,10 +174,25 @@ export function identityProofFromJson(value: unknown): IdentityProof {
       issuedAt: intField(cert.issuedAt, "certificate.issuedAt"),
       expiresAt: intField(cert.expiresAt, "certificate.expiresAt"),
       capabilities: intField(cert.capabilities, "certificate.capabilities"),
-      rootSignature: signatureField(cert.rootSignature, "certificate.rootSignature"),
+      rootSignature: signatureField(cert.rootSignature, "certificate.rootSignature", input.chainId !== undefined),
     };
   }
-  return proof;
+  const signature = signatureField(input.signature, "auth.signature");
+  if (input.chainId !== undefined) {
+    if (
+      typeof input.chainId !== "string" ||
+      !/^[0-9a-f]{64}$/.test(input.chainId) ||
+      input.rootPublicKey !== undefined ||
+      !certificate
+    )
+      throw new Error("Invalid chain identity authority");
+    return { chainId: input.chainId, certificate, signature };
+  }
+  return {
+    rootPublicKey: hexField(input.rootPublicKey, 32, "auth.rootPublicKey"),
+    ...(certificate ? { certificate } : {}),
+    signature,
+  };
 }
 
 /**
@@ -162,11 +205,12 @@ export function verifyIdentityAuthJson(
   operation: string,
   identityHex: unknown,
   now: number = Date.now(),
+  recorded?: RecordedIdentityAuthority,
 ): VerifiedIdentity | null {
   try {
     if (typeof identityHex !== "string" || identityHex.length !== 64) return null;
     const { auth, ...fields } = body;
-    return verifyIdentityAuth(identityProofFromJson(auth), operation, fromHex(identityHex), fields, now);
+    return verifyIdentityAuth(identityProofFromJson(auth), operation, fromHex(identityHex), fields, now, recorded);
   } catch {
     return null;
   }

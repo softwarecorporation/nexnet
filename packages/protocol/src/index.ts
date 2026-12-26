@@ -32,7 +32,14 @@ export {
   verifyIdentityAuth,
   verifyIdentityAuthJson,
 } from "./identity-auth.js";
-export type { IdentityProof, IdentityProofJson, IdentitySigner, VerifiedIdentity } from "./identity-auth.js";
+export type {
+  IdentityProof,
+  IdentityProofJson,
+  IdentitySigner,
+  VerifiedIdentity,
+  RecordedIdentityAuthority,
+  IdentityAuthVerifier,
+} from "./identity-auth.js";
 export {
   SSH_SIGNATURE_NAMESPACE,
   formatSshPublicKey,

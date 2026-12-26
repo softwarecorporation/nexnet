@@ -1,4 +1,4 @@
-import type { DeliveryReceipt, IdentityId } from "@nexnet/types";
+import type { DeliveryReceipt, IdentityId, RecordedIdentityAuthority } from "@nexnet/types";
 import {
   IDENTITY_AUTH_MAX_SKEW_MS,
   identityProofFromJson,
@@ -26,6 +26,7 @@ export function verifyDeliveryReceipt(
   value: unknown,
   senderIdentityId: IdentityId,
   now = Date.now(),
+  authority?: RecordedIdentityAuthority,
 ): DeliveryReceipt | null {
   try {
     if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -54,7 +55,7 @@ export function verifyDeliveryReceipt(
     )
       return null;
     const recipient = fromHex(recipientIdentityId);
-    if (!verifyIdentityAuth(proof, "dm.delivery_receipt", recipient, fields, now)) return null;
+    if (!verifyIdentityAuth(proof, "dm.delivery_receipt", recipient, fields, now, authority)) return null;
     return {
       version,
       senderIdentityId,

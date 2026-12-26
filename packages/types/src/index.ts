@@ -133,6 +133,12 @@ export type DeviceCertificateResolver = (
   deviceId: DeviceId,
 ) => Promise<DeviceCertificate | null>;
 
+/** Resolved from a locally pinned chain, never accepted from a request as authority. */
+export interface RecordedIdentityAuthority {
+  chainId: string;
+  certificate: DeviceCertificate;
+}
+
 export interface IdentityRecord {
   identityId: IdentityId;
   wallet: WalletAddress;
@@ -464,6 +470,6 @@ export interface OutboundQueueLike {
   enqueue(item: OutboundQueueItem): void;
   pending(): OutboundQueueItem[];
   pendingForRecipient(identityId: IdentityId): OutboundQueueItem[];
-  markDelivered(messageId: MessageId, receipt?: unknown): void;
+  markDelivered(messageId: MessageId, receipt?: unknown, authority?: RecordedIdentityAuthority): void;
   markAttempt(messageId: MessageId): void;
 }
