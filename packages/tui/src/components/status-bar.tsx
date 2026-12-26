@@ -1,4 +1,4 @@
-import { connProblem, connStatus, identity } from "../state";
+import { connProblem, connStatus, identity, routingMode } from "../state";
 import { theme, hexToShort } from "../theme";
 
 export function StatusBar() {
@@ -36,7 +36,7 @@ export function StatusBar() {
       paddingLeft={1}
       paddingRight={1}
     >
-      <text fg={statusColor()}>{statusText()}</text>
+      <text fg={statusColor()}>{`${statusText()}${routingMode() === "private" ? " · Tor" : ""}`}</text>
       {connProblem() && <text fg={theme.error}>{`⚠ ${shorten(connProblem()!, 64)}`}</text>}
       <text fg={theme.textDim}>
         {identity()?.username ? identity()!.username : hexToShort(identity()?.publicKeyHex ?? "—")}

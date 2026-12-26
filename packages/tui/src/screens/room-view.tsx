@@ -1,7 +1,7 @@
 import { For, Show } from "solid-js";
 import { useKeyboard } from "@opentui/solid";
 import { createTextAttributes } from "@opentui/core";
-import { rooms, activeRoom, navigate } from "../state";
+import { rooms, activeRoom, navigate, identity } from "../state";
 import { sendDevRoomMessage } from "../dev-client";
 import { theme } from "../theme";
 import { StatusBar } from "../components/status-bar";
@@ -47,6 +47,9 @@ export function RoomViewScreen() {
         </Show>
       </box>
 
+      <Show when={identity()?.kind === "chain"}>
+        <text fg={theme.textDim}>Public blockchain posts are permanent. Do not post private information.</text>
+      </Show>
       <InputBar onSend={handleSend} placeholder="type a room message…" />
       <StatusBar />
     </box>

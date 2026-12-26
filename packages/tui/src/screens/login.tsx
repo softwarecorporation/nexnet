@@ -1,37 +1,55 @@
-import { createSignal } from "solid-js";
+import { createSignal, onCleanup } from "solid-js";
 import { useKeyboard } from "@opentui/solid";
 import { createTextAttributes } from "@opentui/core";
-import { generateIdentity, connectDev } from "../dev-client";
+import { generateIdentity, connectDev, disconnectDev } from "../dev-client";
 import { navigate, identity } from "../state";
 import { theme } from "../theme";
 
 export function LoginScreen() {
-  const [relay, setRelay] = createSignal("ws://localhost:4000");
+  const chainMode = process.env.NEXNET_CHAIN_ENDPOINT !== undefined || process.env.NEXNET_CHAIN_GENESIS !== undefined;
+  const [relay, setRelay] = createSignal(process.env.NEXNET_RELAY_URL ?? "ws://localhost:4000");
   const [mode, setMode] = createSignal<"idle" | "generating" | "connecting">("idle");
   const [selectedItem, setSelectedItem] = createSignal(0);
+  const [error, setError] = createSignal<string | null>(null);
 
-  const items = ["Generate new identity", "Connect"];
+  const items = chainMode ? ["Sign in with wallet-approved SSH key"] : ["Generate new development identity", "Connect"];
+  onCleanup(() => {
+    if (mode() === "connecting") disconnectDev();
+  });
+
+  async function connect() {
+    setMode("connecting");
+    setError(null);
+    try {
+      await connectDev(relay());
+      setMode("idle");
+      navigate("chatList");
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Sign-in failed");
+      setMode("idle");
+    }
+  }
 
   useKeyboard((key) => {
+    if (mode() !== "idle") return;
     if (key.name === "up") setSelectedItem((i) => Math.max(0, i - 1));
     if (key.name === "down") setSelectedItem((i) => Math.min(items.length - 1, i + 1));
     if (key.name === "return" || key.name === "enter") {
-      if (selectedItem() === 0) {
+      if (chainMode) {
+        void connect();
+      } else if (selectedItem() === 0) {
         setMode("generating");
-        const id = generateIdentity();
+        generateIdentity();
         setMode("idle");
       } else if (selectedItem() === 1 && identity()) {
-        setMode("connecting");
-        connectDev(relay()).then(() => {
-          navigate("chatList");
-        });
+        void connect();
       }
     }
   });
 
   return (
     <box flexDirection="column" width="100%" height="100%">
-      <box flexDirection="column" alignItems="center" justifyContent="center" flexGrow={1}>
+      <box flexDirection="column" alignItems="center" paddingTop={1} flexGrow={1}>
         <text fg={theme.accent} attributes={createTextAttributes({ bold: true })}>
           {"  _   _      _ _ _       "}
         </text>
@@ -58,7 +76,11 @@ export function LoginScreen() {
         {identity() ? (
           <text fg={theme.success}>{`✓ Identity: ${identity()!.publicKeyHex.slice(0, 16)}…`}</text>
         ) : (
-          <text fg={theme.textDim}>No identity generated yet.</text>
+          <text fg={theme.textDim}>
+            {chainMode
+              ? "Your wallet keeps the root key. This client signs in with an approved credential."
+              : "No development identity generated yet."}
+          </text>
         )}
 
         <text> </text>
@@ -71,7 +93,7 @@ export function LoginScreen() {
 
         <text> </text>
 
-        <box flexDirection="row" alignItems="center">
+        <box flexDirection="row" alignItems="center" height={1} flexShrink={0}>
           <text fg={theme.textDim}>Relay: </text>
           <input
             value={relay()}
@@ -85,7 +107,19 @@ export function LoginScreen() {
           />
         </box>
 
-        {mode() === "connecting" && <text fg={theme.warning}>◌ Connecting to relay…</text>}
+        {process.env.NEXNET_TOR_PROXY !== undefined && (
+          <box flexDirection="column" flexShrink={0}>
+            <text fg={theme.textDim}>Route: local Tor proxy</text>
+            <text fg={theme.textDim}>No direct fallback or file transfers.</text>
+          </box>
+        )}
+        {chainMode && (
+          <text fg={theme.textDim}>
+            Public room posts are permanent blockchain records. Private DMs stay encrypted and off-chain.
+          </text>
+        )}
+        {mode() === "connecting" && <text fg={theme.warning}>Authorizing device and connecting…</text>}
+        {error() && <text fg={theme.warning}>{error()}</text>}
       </box>
 
       <box

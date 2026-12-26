@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { cryptoProvider, generateKeyPair, generateSigningKeyPair, randomBytes } from "@nexnet/crypto";
 import { NexnetClient, onDirectMessage, publishLocalPrekeys, sendDirectMessage } from "@nexnet/client";
 import { cdeDecode, cdeEncode, identityIdFromWallet, issueDeviceCert } from "@nexnet/protocol";
-import { connectDev, disconnectDev, generateIdentity, sendDevMessage } from "./dev-client";
+import { connectDev, disconnectDev, generateIdentity, sendDevMessage, requestRandomMatch } from "./dev-client";
 import { connProblem, connStatus, conversations, identity } from "./state";
 
 // Real relay and presence service, loaded by path so the typecheck stays local.
@@ -112,6 +112,28 @@ async function until(check: () => boolean, ms = 3000): Promise<void> {
     await Bun.sleep(10);
   }
 }
+
+test("random matching refuses the direct route before disclosing a profile or requesting a candidate", async () => {
+  let requests = 0;
+  const service = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => {
+      requests++;
+      return Response.json({ error: "Must not be requested" });
+    },
+  });
+  const previous = process.env.NEXNET_DISCOVERY_URL;
+  process.env.NEXNET_DISCOVERY_URL = service.url.origin;
+  try {
+    await expect(requestRandomMatch([])).rejects.toThrow("requires the private route");
+    expect(requests).toBe(0);
+  } finally {
+    if (previous === undefined) delete process.env.NEXNET_DISCOVERY_URL;
+    else process.env.NEXNET_DISCOVERY_URL = previous;
+    await service.stop(true);
+  }
+});
 
 test("a DM that cannot be sent is shown as failed, never as delivered", async () => {
   const nobody = "ab".repeat(32); // no published prekeys, never online

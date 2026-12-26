@@ -4,6 +4,8 @@ import { ChatListScreen } from "./screens/chat-list";
 import { DmViewScreen } from "./screens/dm-view";
 import { RoomViewScreen } from "./screens/room-view";
 import { DiscoverScreen } from "./screens/discover";
+import { ProfileScreen } from "./screens/profile";
+import { RandomMatchScreen } from "./screens/random-match";
 import { theme } from "./theme";
 
 export function App() {
@@ -17,6 +19,10 @@ export function App() {
         return <RoomViewScreen />;
       case "discover":
         return <DiscoverScreen />;
+      case "profile":
+        return <ProfileScreen />;
+      case "randomMatch":
+        return <RandomMatchScreen />;
       default:
         return <LoginScreen />;
     }

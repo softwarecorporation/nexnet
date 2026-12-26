@@ -4,6 +4,7 @@ import { createTextAttributes } from "@opentui/core";
 import { conversations, rooms, setActivePeer, setActiveRoom, navigate, type Conversation, type Room } from "../state";
 import { theme, formatTime, truncate } from "../theme";
 import { StatusBar } from "../components/status-bar";
+import { disconnectDev } from "../dev-client";
 
 export function ChatListScreen() {
   const [selected, setSelected] = createSignal(0);
@@ -17,6 +18,24 @@ export function ChatListScreen() {
   }
 
   useKeyboard((key) => {
+    if (["o", "n", "p", "r"].includes(key.name)) key.preventDefault();
+    if (key.name === "o") {
+      disconnectDev();
+      navigate("login");
+      return;
+    }
+    if (key.name === "n") {
+      navigate("discover");
+      return;
+    }
+    if (key.name === "p") {
+      navigate("profile");
+      return;
+    }
+    if (key.name === "r") {
+      navigate("randomMatch");
+      return;
+    }
     const items = selectableItems();
     if (items.length === 0) return;
 
@@ -33,22 +52,17 @@ export function ChatListScreen() {
         navigate("room");
       }
     }
-    if (key.name === "n") navigate("discover");
   });
 
   return (
     <box flexDirection="column" width="100%" height="100%">
-      <box
-        flexDirection="row"
-        justifyContent="space-between"
-        backgroundColor={theme.headerBg}
-        paddingLeft={1}
-        paddingRight={1}
-      >
+      <box flexDirection="column" flexShrink={0} backgroundColor={theme.headerBg} paddingLeft={1} paddingRight={1}>
         <text fg={theme.accent} attributes={createTextAttributes({ bold: true })}>
           Nexnet — chat list
         </text>
-        <text fg={theme.textDim}>n new · Enter open</text>
+        <text fg={theme.textDim}>n discover · p profile · o sign out</text>
+        <text fg={theme.textDim}>r private random match</text>
+        <text fg={theme.textDim}>Up/down choose · Enter opens</text>
       </box>
 
       <box flexDirection="column" flexGrow={1} paddingLeft={1} paddingRight={1} paddingTop={1}>

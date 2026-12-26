@@ -140,13 +140,19 @@
       "name": "@nexnet/tui",
       "version": "0.0.1",
       "dependencies": {
+        "@nexnet/agent": "workspace:*",
+        "@nexnet/chain": "workspace:*",
         "@nexnet/client": "workspace:*",
         "@nexnet/crypto": "workspace:*",
         "@nexnet/protocol": "workspace:*",
+        "@nexnet/rooms": "workspace:*",
         "@nexnet/types": "workspace:*",
         "@opentui/core": "latest",
         "@opentui/solid": "latest",
         "solid-js": "^1",
+      },
+      "devDependencies": {
+        "viem": "2.58.15",
       },
     },
     "packages/types": {

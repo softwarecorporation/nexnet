@@ -2,7 +2,7 @@ import { createSignal } from "solid-js";
 
 // ── Screen routing ──────────────────────────────────────────────────
 
-export type Screen = "login" | "chatList" | "dm" | "room" | "discover";
+export type Screen = "login" | "chatList" | "dm" | "room" | "discover" | "profile" | "randomMatch";
 
 const [screen, setScreen] = createSignal<Screen>("login");
 export { screen };
@@ -10,12 +10,10 @@ export const navigate = setScreen;
 
 // ── Identity ────────────────────────────────────────────────────────
 
-export interface LocalIdentity {
+export type LocalIdentity = {
   publicKeyHex: string;
-  secretKey: Uint8Array;
-  publicKey: Uint8Array;
   username: string;
-}
+} & ({ kind: "development"; secretKey: Uint8Array; publicKey: Uint8Array } | { kind: "chain" });
 
 const [identity, setIdentity] = createSignal<LocalIdentity | null>(null);
 export { identity, setIdentity };
@@ -26,6 +24,9 @@ export type ConnStatus = "disconnected" | "connecting" | "connected" | "reconnec
 
 const [connStatus, setConnStatus] = createSignal<ConnStatus>("disconnected");
 export { connStatus, setConnStatus };
+
+const [routingMode, setRoutingMode] = createSignal<"direct" | "private">("direct");
+export { routingMode, setRoutingMode };
 
 /** Why the connection is degraded (expired certificate, rejected auth, prekey publish failure); null when healthy. */
 const [connProblem, setConnProblem] = createSignal<string | null>(null);

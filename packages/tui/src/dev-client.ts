@@ -3,9 +3,14 @@
  * Ed25519 keypairs, XChaCha20-Poly1305 encryption, WebSocket relay.
  */
 
-import { generateKeyPair, generateSigningKeyPair, cryptoProvider, randomBytes } from "@nexnet/crypto";
+import { generateKeyPair, generateSigningKeyPair, cryptoProvider, randomBytes, sign } from "@nexnet/crypto";
+import { chainFromEnv, type RoomPost } from "@nexnet/chain";
+import { nativeChainCredential } from "@nexnet/agent/node-chain";
+import { RoomSession } from "@nexnet/rooms";
 import {
   NexnetClient,
+  DiscoveryClient,
+  DiscoveryRequestError,
   sendDirectMessage,
   joinRoom,
   sendRoomMessage,
@@ -14,18 +19,26 @@ import {
   onDirectMessage,
   publishLocalPrekeys,
   DEVICE_CERT_LIFETIME_MS,
+  DEFAULT_DEVICE_LIMITS,
+  createPersistentClient,
+  reauthorizePersistentClient,
+  directNetwork,
+  type PersistentClientConfig,
 } from "@nexnet/client";
-import { cdeEncode, cdeDecode, identityIdFromWallet, issueDeviceCert } from "@nexnet/protocol";
-import { mkdtempSync } from "node:fs";
+import { createTorNetwork } from "@nexnet/client/tor";
+import { cdeEncode, cdeDecode, fromHex, toHex, identityIdFromWallet, issueDeviceCert } from "@nexnet/protocol";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CborCdeCodec } from "@nexnet/types";
+import type { CborCdeCodec, DeviceCertificate, OutboundQueueItem } from "@nexnet/types";
+import { referenceDeviceStorage } from "./device-storage";
 
 import {
   identity,
   setIdentity,
   setConnStatus,
   setConnProblem,
+  setRoutingMode,
   addMessage,
   addRoomMessage,
   updateMessage,
@@ -33,9 +46,12 @@ import {
   setOnlinePeers,
   onlinePeers,
   setRooms,
+  setConversations,
+  setDiscoveredUsers,
   nextMsgId,
   type LocalIdentity,
   type ChatMessage,
+  type DiscoveredUser,
 } from "./state";
 
 // ── Codec singleton ─────────────────────────────────────────────────
@@ -45,6 +61,13 @@ const codec: CborCdeCodec = { encode: cdeEncode, decode: cdeDecode };
 // ── Client singleton ────────────────────────────────────────────────
 
 let client: NexnetClient | null = null;
+let chainSession: RoomSession | null = null;
+let chainRefresh: ReturnType<typeof setInterval> | undefined;
+let connecting: AbortController | null = null;
+let closing: Promise<void> = Promise.resolve();
+const privateSends = new Set<Promise<unknown>>();
+const chainRooms = new Map<string, string>();
+const pendingPosts = new Map<string, { roomId: string; message: ChatMessage }>();
 
 /** Own DMs awaiting a delivery receipt: message id hex → where it is shown. */
 const awaitingReceipt = new Map<string, { peerHex: string; id: string }>();
@@ -56,12 +79,20 @@ function errorText(error: unknown): string {
 // ── Public API ──────────────────────────────────────────────────────
 
 export function generateIdentity(): LocalIdentity {
+  if (
+    chainFromEnv({
+      NEXNET_CHAIN_ENDPOINT: process.env.NEXNET_CHAIN_ENDPOINT,
+      NEXNET_CHAIN_GENESIS: process.env.NEXNET_CHAIN_GENESIS,
+    })
+  )
+    throw new Error("Use your wallet-approved credential to sign in to the chain");
   const kp = generateSigningKeyPair();
   // Relays and services only accept an identity id derived from the root key.
   const identityId = identityIdFromWallet(kp.publicKey);
   const identityIdHex = hexEncode(identityId);
 
   const id: LocalIdentity = {
+    kind: "development",
     publicKeyHex: identityIdHex,
     secretKey: kp.secretKey,
     publicKey: kp.publicKey,
@@ -78,56 +109,174 @@ export function generateIdentity(): LocalIdentity {
 export async function connectDev(
   relayUrl: string,
   presenceUrl: string | undefined = process.env.NEXNET_PRESENCE_URL,
+  deviceStorage?: Pick<PersistentClientConfig, "storagePath" | "unlockKey">,
 ): Promise<void> {
-  const id = identity();
-  if (!id) throw new Error("generate identity first");
-
+  disconnectDev();
+  const attempt = new AbortController();
+  connecting = attempt;
   setConnStatus("connecting");
-
-  const identityId = identityIdFromWallet(id.publicKey);
-  // This process holds the root key, so it certifies (and later renews) its own device key.
+  await closing;
+  attempt.signal.throwIfAborted();
+  let id = identity();
   const deviceKey = generateSigningKeyPair();
   const deviceId = randomBytes(32);
   const now = Date.now();
-  const deviceCertificate = issueDeviceCert(
-    id.secretKey,
-    deviceKey.publicKey,
-    generateKeyPair().publicKey,
-    deviceId,
-    identityId,
-    now,
-    now + DEVICE_CERT_LIFETIME_MS,
-    1,
-  );
-
-  client = new NexnetClient({
-    identityId,
-    deviceId,
-    crypto: cryptoProvider,
-    codec,
-    relayUrl,
-    presenceUrl,
-    // ponytail: throwaway dedupe log until local-first history
-    storagePath: mkdtempSync(join(tmpdir(), "nexnet-tui-")),
-    signingSecretKey: id.secretKey,
-    rootPublicKey: id.publicKey,
-    deviceSigningSecretKey: deviceKey.secretKey,
-    deviceSigningPublicKey: deviceKey.publicKey,
-    deviceCertificate,
-    renewDeviceCertificate: async (certificate, now) =>
-      issueDeviceCert(
-        id.secretKey,
-        certificate.deviceSigningPublicKey,
-        certificate.deviceEncryptionPublicKey,
-        certificate.deviceId,
-        certificate.accountId,
+  let prepared: NexnetClient | undefined;
+  let chain: ReturnType<typeof chainFromEnv> = null;
+  try {
+    const network =
+      process.env.NEXNET_TOR_PROXY === undefined ? directNetwork : createTorNetwork(process.env.NEXNET_TOR_PROXY);
+    chain = chainFromEnv(
+      {
+        NEXNET_CHAIN_ENDPOINT: process.env.NEXNET_CHAIN_ENDPOINT,
+        NEXNET_CHAIN_GENESIS: process.env.NEXNET_CHAIN_GENESIS,
+      },
+      network.fetch,
+    );
+    if (chain) {
+      const authority = chain;
+      const credential = nativeChainCredential();
+      if (!credential) throw new Error("Set NEXNET_IDENTITY and a wallet-approved NEXNET_SSH_KEY");
+      const storage = deviceStorage
+        ? { ...deviceStorage, unlockKey: new Uint8Array(deviceStorage.unlockKey) }
+        : await referenceDeviceStorage(chain.id, credential.identity);
+      const authorize = async (
+        previous: DeviceCertificate,
+        issuedAt: number,
+        signer: (message: Uint8Array) => Uint8Array,
+      ) => {
+        attempt.signal.throwIfAborted();
+        const certificate = await authority.certifyDeviceWithCredential({
+          ...credential,
+          device: {
+            deviceId: toHex(previous.deviceId),
+            publicKey: toHex(previous.deviceSigningPublicKey),
+            encryptionPublicKey: toHex(previous.deviceEncryptionPublicKey),
+            issuedAt,
+            expiresAt: issuedAt + DEVICE_CERT_LIFETIME_MS,
+            capabilities: previous.capabilities,
+          },
+          sign: async (message) => {
+            attempt.signal.throwIfAborted();
+            return toHex(signer(new TextEncoder().encode(message)));
+          },
+        });
+        attempt.signal.throwIfAborted();
+        return certificate;
+      };
+      try {
+        const config: PersistentClientConfig = {
+          ...storage,
+          crypto: cryptoProvider,
+          codec,
+          relayUrl,
+          presenceUrl,
+          network,
+          identityChain: chain,
+        };
+        if (existsSync(join(storage.storagePath, "device.db"))) {
+          prepared = await reauthorizePersistentClient(config, fromHex(credential.identity), authorize);
+        } else {
+          const encryption = generateKeyPair();
+          try {
+            const previous: DeviceCertificate = {
+              accountId: fromHex(credential.identity),
+              deviceId,
+              deviceSigningPublicKey: deviceKey.publicKey,
+              deviceEncryptionPublicKey: encryption.publicKey,
+              issuedAt: now,
+              expiresAt: now + DEVICE_CERT_LIFETIME_MS,
+              capabilities: 1,
+              rootSignature: new Uint8Array(),
+            };
+            const signer = (message: Uint8Array) => sign(deviceKey.secretKey, message);
+            const certificate = await authorize(previous, now, signer);
+            prepared = createPersistentClient(
+              {
+                ...config,
+                renewDeviceCertificate: (cert, issuedAt) =>
+                  authorize(cert, issuedAt, (message) => {
+                    if (!prepared?.deviceSigningSecretKey) throw new Error("Device is not open");
+                    return sign(prepared.deviceSigningSecretKey, message);
+                  }),
+              },
+              {
+                identityId: fromHex(credential.identity),
+                deviceId,
+                chainId: chain.id,
+                deviceSigningSecretKey: deviceKey.secretKey,
+                deviceSigningPublicKey: deviceKey.publicKey,
+                deviceCertificate: certificate,
+              },
+            );
+          } finally {
+            encryption.secretKey.fill(0);
+          }
+        }
+        prepared.persistentState!.configureLimits(DEFAULT_DEVICE_LIMITS);
+        attempt.signal.throwIfAborted();
+        chainSession = await RoomSession.connectWithCredential(chain, { ...credential, signal: attempt.signal });
+        attempt.signal.throwIfAborted();
+        id = { kind: "chain", publicKeyHex: credential.identity, username: credential.identity.slice(0, 12) };
+        setIdentity(id);
+      } finally {
+        storage.unlockKey.fill(0);
+      }
+    } else {
+      if (!id || id.kind !== "development") throw new Error("generate a development identity first");
+      const local = id;
+      const identityId = identityIdFromWallet(local.publicKey);
+      const deviceCertificate = issueDeviceCert(
+        local.secretKey,
+        deviceKey.publicKey,
+        generateKeyPair().publicKey,
+        deviceId,
+        identityId,
         now,
         now + DEVICE_CERT_LIFETIME_MS,
-        certificate.capabilities,
-      ),
-  });
+        1,
+      );
+      prepared = new NexnetClient({
+        identityId,
+        signingSecretKey: local.secretKey,
+        rootPublicKey: local.publicKey,
+        deviceCertificate,
+        renewDeviceCertificate: async (certificate, issuedAt) =>
+          issueDeviceCert(
+            local.secretKey,
+            certificate.deviceSigningPublicKey,
+            certificate.deviceEncryptionPublicKey,
+            certificate.deviceId,
+            certificate.accountId,
+            issuedAt,
+            issuedAt + DEVICE_CERT_LIFETIME_MS,
+            certificate.capabilities,
+          ),
+        deviceId,
+        crypto: cryptoProvider,
+        codec,
+        relayUrl,
+        presenceUrl,
+        network,
+        storagePath: mkdtempSync(join(tmpdir(), "nexnet-tui-")),
+        deviceSigningSecretKey: deviceKey.secretKey,
+        deviceSigningPublicKey: deviceKey.publicKey,
+      });
+    }
+  } catch (error) {
+    await prepared?.close();
+    deviceKey.secretKey.fill(0);
+    if (connecting === attempt) disconnectDev();
+    setConnProblem(errorText(error));
+    throw error;
+  }
+  if (!id || !prepared) throw new Error("Sign-in did not return an identity");
+  if (prepared.deviceSigningSecretKey !== deviceKey.secretKey) deviceKey.secretKey.fill(0);
+  client = prepared;
   const active = client;
+  setRoutingMode(active.network.mode);
   setConnProblem(null);
+  if (active.persistentState) restorePrivateHistory(active);
 
   // Status follows the real connection, not the last successful connect.
   active.on("connected", () => {
@@ -160,6 +309,7 @@ export async function connectDev(
 
   // Listen before connecting and publishing prekeys, so an early DM or receipt is not dropped.
   client.on("verified_delivery_receipt", (data) => {
+    if (client !== active) return;
     const receipt = data as { from?: unknown; messageId?: Uint8Array | null };
     if (!receipt.messageId) return;
     const key = hexEncode(receipt.messageId);
@@ -171,9 +321,10 @@ export async function connectDev(
   });
 
   onDirectMessage(client, (envelope, payload) => {
+    if (client !== active) return;
     const authorHex = hexEncode(envelope.senderIdentityId);
     const msg: ChatMessage = {
-      id: nextMsgId(),
+      id: hexEncode(envelope.messageId),
       senderHex: authorHex,
       senderName: authorHex.slice(0, 12),
       text: payload.text ?? "[non-text message]",
@@ -187,6 +338,7 @@ export async function connectDev(
   // Subscribe before connect: the initial authenticated snapshot can arrive immediately.
   setOnlinePeers(new Set<string>());
   client.on("presence", (data) => {
+    if (client !== active) return;
     const p = data as { identityId?: string; status?: string };
     if (!p.identityId) return;
     const peers = new Set(onlinePeers());
@@ -196,26 +348,56 @@ export async function connectDev(
   });
 
   try {
-    await client.connect();
-  } catch {
-    client.disconnect();
-    client = null;
-    setConnStatus("disconnected");
-    return;
+    await active.connect();
+    attempt.signal.throwIfAborted();
+  } catch (error) {
+    void active.disconnect();
+    if (client === active) {
+      disconnectDev();
+      setConnProblem(errorText(error));
+    }
+    throw error;
   }
 
   // Rooms only need the relay; a presence failure must not drop the session,
   // but peers cannot open new DM sessions to us until a publish succeeds.
-  if (presenceUrl) {
-    await publishLocalPrekeys(active).catch((error: unknown) =>
-      setConnProblem(`prekey publish failed (${errorText(error)}); peers cannot start DMs with you`),
+  if (active.presenceUrl) {
+    await publishLocalPrekeys(active).catch(
+      (error: unknown) =>
+        client === active &&
+        setConnProblem(`prekey publish failed (${errorText(error)}); peers cannot start DMs with you`),
     );
   }
+  attempt.signal.throwIfAborted();
 
   setConnStatus("connected");
 
   // Subscribe to default rooms
   const defaultRooms = ["general", "dev"];
+  if (chain && chainSession) {
+    for (const name of defaultRooms) chainRooms.set(hexEncode(deriveRoomId(active.crypto, name)), name);
+    refreshChainRooms(chainSession);
+    const session = chainSession;
+    let refreshing = false;
+    chainRefresh = setInterval(() => {
+      if (refreshing || chainSession !== session) return;
+      refreshing = true;
+      void chain
+        .sync()
+        .then(
+          () => {
+            if (chainSession === session) refreshChainRooms(session);
+          },
+          (error: unknown) => {
+            if (chainSession === session) setConnProblem(`Chain refresh failed (${errorText(error)})`);
+          },
+        )
+        .finally(() => {
+          refreshing = false;
+        });
+    }, 5000);
+    return;
+  }
   for (const name of defaultRooms) {
     const roomId = deriveRoomId(client.crypto, name);
     const roomIdHex = hexEncode(roomId);
@@ -255,6 +437,58 @@ export async function connectDev(
   }
 }
 
+function refreshChainRooms(session: RoomSession): void {
+  if ([...pendingPosts.values()].some(({ message }) => message.error === undefined)) return;
+  const message = (post: RoomPost): ChatMessage => ({
+    id: post.id,
+    senderHex: post.identity,
+    senderName: post.username ?? post.identity.slice(0, 12),
+    text: post.text,
+    createdAt: post.at,
+    delivered: true,
+    own: post.identity === session.identity,
+  });
+  setRooms(
+    [...chainRooms].map(([id, name]) => {
+      const messages = session.chain.messages(name, 200).map(message);
+      for (const pending of pendingPosts.values()) if (pending.roomId === id) messages.push(pending.message);
+      return { id, name: `#${name}`, memberCount: 0, messages, lastActivity: messages.at(-1)?.createdAt ?? 0 };
+    }),
+  );
+}
+
+function restorePrivateHistory(active: NexnetClient): void {
+  const state = active.persistentState!;
+  awaitingReceipt.clear();
+  setConversations([]);
+  const messages: { peerHex: string; message: ChatMessage }[] = [];
+  for (const { envelope, payload, contentExpired } of active.inbox()) {
+    const peerHex = hexEncode(envelope.senderIdentityId);
+    messages.push({
+      peerHex,
+      message: {
+        id: hexEncode(envelope.messageId),
+        senderHex: peerHex,
+        senderName: peerHex.slice(0, 12),
+        text: contentExpired ? "[message content expired]" : (payload.text ?? "[non-text message]"),
+        createdAt: envelope.createdAt,
+        delivered: true,
+        own: false,
+      },
+    });
+  }
+  for (const name of state.store.keys("tui:outbox:")) {
+    const saved = state.read<{ peerHex: string; message: ChatMessage }>(name);
+    const messageId = name.slice("tui:outbox:".length);
+    const item = state.read<OutboundQueueItem>(`queue:${messageId}`);
+    const delivered = item.deliveryState === "delivered";
+    messages.push({ ...saved, message: { ...saved.message, delivered, queued: !delivered } });
+    if (!delivered) awaitingReceipt.set(messageId, { peerHex: saved.peerHex, id: saved.message.id });
+  }
+  messages.sort((a, b) => a.message.createdAt - b.message.createdAt);
+  for (const { peerHex, message } of messages) addMessage(peerHex, message);
+}
+
 export function sendDevMessage(recipientHex: string, text: string): Promise<ChatMessage> {
   const id = identity();
   const active = client;
@@ -273,14 +507,34 @@ export function sendDevMessage(recipientHex: string, text: string): Promise<Chat
   addMessage(recipientHex, msg);
 
   // Delivered only when the recipient's receipt arrives; failures stay visible.
-  return sendDirectMessage(active, hexDecode(recipientHex), text).then(
+  const sending = sendDirectMessage(
+    active,
+    hexDecode(recipientHex),
+    text,
+    undefined,
+    active.persistentState
+      ? {
+          commitMetadata(messageId) {
+            active.persistentState!.write(`tui:outbox:${hexEncode(messageId)}`, {
+              peerHex: recipientHex,
+              message: msg,
+            });
+            awaitingReceipt.set(hexEncode(messageId), { peerHex: recipientHex, id: msg.id });
+          },
+        }
+      : undefined,
+  ).then(
     (messageId) => {
       // The sender's durable queue retains the encrypted message while a peer
       // is offline. Lack of a receipt means queued, not lost or delivered.
       const key = hexEncode(messageId);
-      awaitingReceipt.set(key, { peerHex: recipientHex, id: msg.id });
-      updateMessage(recipientHex, msg.id, { queued: true });
-      return { ...msg, queued: true };
+      if (client !== active) return { ...msg, queued: true };
+      const delivered = active.persistentState
+        ? active.persistentState.read<OutboundQueueItem>(`queue:${key}`).deliveryState === "delivered"
+        : false;
+      if (!delivered) awaitingReceipt.set(key, { peerHex: recipientHex, id: msg.id });
+      updateMessage(recipientHex, msg.id, { delivered, queued: !delivered });
+      return { ...msg, delivered, queued: !delivered };
     },
     (error: unknown) => {
       const reason = error instanceof Error ? error.message : "send failed";
@@ -291,10 +545,13 @@ export function sendDevMessage(recipientHex: string, text: string): Promise<Chat
           ? reason
           : `NEXNET_PRESENCE_URL is not set, so this peer's prekeys cannot be fetched (${reason})`,
       };
-      updateMessage(recipientHex, msg.id, { error: failed.error });
+      if (client === active) updateMessage(recipientHex, msg.id, { error: failed.error });
       return failed;
     },
   );
+  privateSends.add(sending);
+  void sending.finally(() => privateSends.delete(sending));
+  return sending;
 }
 
 export function sendDevRoomMessage(roomId: string, text: string): Promise<ChatMessage> {
@@ -312,6 +569,32 @@ export function sendDevRoomMessage(roomId: string, text: string): Promise<ChatMe
     own: true,
   };
 
+  const session = chainSession;
+  if (active.identityChain) {
+    const name = chainRooms.get(roomId);
+    if (!session || !name) throw new Error("Reconnect to this chain room before posting");
+    pendingPosts.set(msg.id, { roomId, message: msg });
+    addRoomMessage(roomId, msg);
+    return session.post(name, text).then(
+      (post) => {
+        pendingPosts.delete(msg.id);
+        if (chainSession === session) {
+          updateRoomMessage(roomId, msg.id, { id: post.id, createdAt: post.at, delivered: true });
+          refreshChainRooms(session);
+        }
+        return { ...msg, id: post.id, delivered: true };
+      },
+      (error: unknown) => {
+        const failed = { ...msg, error: errorText(error) };
+        if (chainSession === session) {
+          pendingPosts.set(msg.id, { roomId, message: failed });
+          updateRoomMessage(roomId, msg.id, failed);
+          refreshChainRooms(session);
+        }
+        return failed;
+      },
+    );
+  }
   addRoomMessage(roomId, msg);
 
   return sendRoomMessage(active, hexDecode(roomId), text).then(
@@ -327,13 +610,123 @@ export function sendDevRoomMessage(roomId: string, text: string): Promise<ChatMe
   );
 }
 
-export function disconnectDev(): void {
-  // Pending receipts are kept: one may still arrive after reconnecting.
+async function withDiscovery<T>(
+  operation: (discovery: DiscoveryClient, active: NexnetClient) => Promise<T>,
+): Promise<T> {
+  const active = client;
+  if (!active) throw new Error("Sign in before using discovery");
+  const url = process.env.NEXNET_DISCOVERY_URL;
+  if (!url) throw new Error("Set NEXNET_DISCOVERY_URL to a discovery service, then retry");
+  const result = await operation(new DiscoveryClient(active, { url }), active);
+  if (client !== active) throw new Error("Account disconnected during discovery; sign in and retry");
+  return result;
+}
+
+export function searchDiscovery(query: { by: "interest" | "language"; value: string }): Promise<DiscoveredUser[]> {
+  return withDiscovery(async (discovery, active) => {
+    const profiles =
+      query.by === "language"
+        ? await discovery.searchByLanguage(query.value)
+        : await discovery.searchByInterest(query.value);
+    return profiles
+      .filter((profile) => profile.identityId !== active.identityHex)
+      .map((profile) => ({
+        identityHex: profile.identityId,
+        username: profile.username ?? "No username",
+        bio: profile.bio ?? "",
+        interests: profile.interests,
+        online: profile.online,
+        reputationEvidence: profile.reputationEvidence,
+      }));
+  });
+}
+
+export function loadDiscoveryProfile() {
+  return withDiscovery((discovery, active) => discovery.profile(active.identityHex));
+}
+
+export function publishDiscoveryProfile(input: { bio: string; interests: string[]; languages: string[] }) {
+  return withDiscovery((discovery, active) =>
+    discovery.publishProfile({
+      ...input,
+      ...(active.identityChain ? {} : { username: active.identityHex.slice(0, 12) }),
+    }),
+  );
+}
+
+export function removeDiscoveryProfile() {
+  return withDiscovery((discovery) => discovery.removeProfile());
+}
+
+export function requestRandomMatch(exclude: string[]): Promise<DiscoveredUser | null> {
+  return withDiscovery(async (discovery, active) => {
+    if (active.network.mode !== "private")
+      throw new Error("Random matching requires the private route. Set NEXNET_TOR_PROXY and sign in again.");
+    const profile = await discovery.profile(active.identityHex);
+    if (client !== active) throw new Error("Account disconnected during discovery; sign in and retry");
+    if (!profile || (!profile.interests.length && !profile.languages.length))
+      throw new Error("Publish interest tags or languages in your public profile before matching.");
+    try {
+      const match = await discovery.randomMatch({
+        interests: profile.interests,
+        languages: profile.languages,
+        exclude: exclude.slice(-256),
+      });
+      return match
+        ? {
+            identityHex: match.identityId,
+            username: match.username ?? "No username",
+            bio: match.bio ?? "",
+            interests: match.interests,
+            online: true,
+            reputationEvidence: match.reputationEvidence,
+          }
+        : null;
+    } catch (error) {
+      if (error instanceof DiscoveryRequestError && error.status === 429)
+        throw new Error(
+          error.retryAfterMs === undefined
+            ? "Matching is rate-limited. Wait before trying again."
+            : `Matching is rate-limited. Try again in ${Math.ceil(error.retryAfterMs / 1000)} seconds.`,
+        );
+      throw error;
+    }
+  });
+}
+
+export function blockDiscoveryIdentity(identityHex: string) {
+  return withDiscovery((discovery) => discovery.block(identityHex));
+}
+
+export function disconnectDev(): Promise<void> {
+  connecting?.abort();
+  connecting = null;
+  clearInterval(chainRefresh);
+  chainRefresh = undefined;
+  chainSession?.disconnect();
+  chainSession = null;
+  chainRooms.clear();
+  pendingPosts.clear();
   const active = client;
   client = null;
-  active?.disconnect();
+  void active?.disconnect();
+  if (active) {
+    const previous = closing;
+    closing = Promise.allSettled([previous, ...privateSends]).then(async () => {
+      await active.close();
+      active.deviceSigningSecretKey?.fill(0);
+    });
+  }
+  if (active?.identityChain) {
+    awaitingReceipt.clear();
+    setIdentity(null);
+    setRooms([]);
+    setConversations([]);
+  }
   setConnStatus("disconnected");
   setOnlinePeers(new Set<string>());
+  setDiscoveredUsers([]);
+  return closing;
 }
 
 // ── Hex helpers ─────────────────────────────────────────────────────
