@@ -41,6 +41,12 @@ pub enum Request {
     State,
     #[serde(rename = "identity.create")]
     IdentityCreate,
+    #[serde(rename = "identity.forget")]
+    IdentityForget,
+    #[serde(rename = "identity.copy")]
+    IdentityCopy,
+    #[serde(rename = "username.register")]
+    RegisterUsername { username: String },
     #[serde(rename = "signin")]
     Signin { method: String },
     #[serde(rename = "signout")]
@@ -157,6 +163,10 @@ pub struct State {
     pub session: Option<Session>,
     #[serde(default)]
     pub owner: bool,
+    #[serde(rename = "ownerConfigured", default)]
+    pub owner_configured: Option<bool>,
+    #[serde(rename = "walletAddress", default)]
+    pub wallet_address: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -167,6 +177,10 @@ pub struct Hello {
     pub protocol: u32,
     #[serde(default)]
     pub methods: Vec<String>,
+    #[serde(rename = "browserAccount", default)]
+    pub browser_account: bool,
+    #[serde(rename = "chainBacked", default)]
+    pub chain_backed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

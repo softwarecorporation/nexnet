@@ -156,6 +156,9 @@ enum Pending {
     Hello,
     State,
     Create,
+    ForgetLocalData,
+    CopyIdentity,
+    RegisterUsername,
     Signin(String),
     Signout,
     History(Channel),
@@ -177,6 +180,9 @@ pub struct App {
     pub quit: bool,
     pub pane_w: usize,
     pub pane_h: usize,
+    pub identity_scroll: usize,
+    pub confirm_forget: bool,
+    pub username_draft: Option<Draft>,
     method: Option<String>,
     pending: HashMap<u64, Pending>,
     sent_at: HashMap<u64, std::time::Instant>,
@@ -218,6 +224,9 @@ impl App {
             quit: false,
             pane_w: 80,
             pane_h: 10,
+            identity_scroll: 0,
+            confirm_forget: false,
+            username_draft: None,
             method: None,
             pending: HashMap::new(),
             sent_at: HashMap::new(),
@@ -266,8 +275,8 @@ impl App {
                 return Some(m.clone());
             }
         }
-        if methods.iter().any(|m| m == "wallet") {
-            return Some(String::from("wallet"));
+        if methods.iter().any(|m| m == "passkey") {
+            return Some(String::from("passkey"));
         }
         methods.first().cloned()
     }
@@ -280,10 +289,16 @@ impl App {
         self.page.channel().map(|c| self.draft(c))
     }
 
-    pub fn pending_signin(&self) -> bool {
-        self.pending
-            .values()
-            .any(|p| matches!(p, Pending::Signin(_)))
+    pub fn pending_account_action(&self) -> bool {
+        self.pending.values().any(|p| {
+            matches!(
+                p,
+                Pending::Signin(_)
+                    | Pending::ForgetLocalData
+                    | Pending::Signout
+                    | Pending::RegisterUsername
+            )
+        })
     }
 
     pub fn post_in_flight(&self) -> bool {
@@ -318,7 +333,9 @@ impl App {
             .iter()
             .filter(|(id, at)| {
                 let limit = match self.pending.get(id) {
-                    Some(Pending::Signin(_) | Pending::Create) => interactive_timeout,
+                    Some(Pending::Signin(_) | Pending::Create | Pending::RegisterUsername) => {
+                        interactive_timeout
+                    }
                     _ => timeout,
                 };
                 now.saturating_duration_since(**at) >= limit
@@ -429,6 +446,9 @@ impl App {
 
     fn set_state(&mut self, state: State) {
         self.state = Some(state);
+        if !self.signed_in() {
+            self.username_draft = None;
+        }
         if self.editing && !self.can_edit(self.page) {
             self.editing = false;
         }
@@ -459,6 +479,27 @@ impl App {
                 Ok(s) => {
                     self.set_state(s);
                     self.set_status("identity created", StatusKind::Ok);
+                }
+                Err(_) => self.on_malformed(),
+            },
+            Pending::ForgetLocalData => match protocol::decode::<State>(v) {
+                Ok(s) => {
+                    self.set_state(s);
+                    self.set_status(
+                        "old browser account data removed; extension wallet unchanged",
+                        StatusKind::Ok,
+                    );
+                }
+                Err(_) => self.on_malformed(),
+            },
+            Pending::CopyIdentity => {
+                self.set_status("public ID copied (safe to share)", StatusKind::Ok)
+            }
+            Pending::RegisterUsername => match protocol::decode::<State>(v) {
+                Ok(s) => {
+                    self.set_state(s);
+                    self.username_draft = None;
+                    self.set_status("username finalized on Nexnet", StatusKind::Ok);
                 }
                 Err(_) => self.on_malformed(),
             },
@@ -512,7 +553,12 @@ impl App {
         let mut msg = human_error(&e.code, &e.message, is_post);
         match pending {
             Pending::Signin(_) => msg = format!("sign-in failed: {msg}"),
+            Pending::ForgetLocalData => msg = format!("removal failed: {msg}"),
+            Pending::CopyIdentity => {
+                msg = String::from("copy blocked: read the full public ID on this page")
+            }
             Pending::Create => msg = format!("identity creation failed: {msg}"),
+            Pending::RegisterUsername => msg = format!("username not registered: {msg}"),
             Pending::Signout => msg = format!("sign-out failed: {msg}"),
             Pending::History(_) => msg = format!("history unavailable: {msg}"),
             _ => {}
@@ -524,7 +570,7 @@ impl App {
     }
 
     pub fn handle_key_at(&mut self, key: KeyEvent, now: std::time::Instant) {
-        if self.editing && key.kind != KeyEventKind::Release {
+        if (self.editing || self.username_draft.is_some()) && key.kind != KeyEventKind::Release {
             let burst = self
                 .last_edit_key
                 .is_some_and(|at| now.saturating_duration_since(at) < PASTE_GAP);
@@ -538,6 +584,15 @@ impl App {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
+        if let Some(draft) = &mut self.username_draft {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                if draft.text.len() + c.len_utf8() > 32 {
+                    break;
+                }
+                draft.insert(c);
+            }
+            return;
+        }
         if !self.editing {
             return;
         }
@@ -577,7 +632,9 @@ impl App {
             self.quit = true;
             return;
         }
-        if self.editing {
+        if self.username_draft.is_some() {
+            self.username_key(key, ctrl);
+        } else if self.editing {
             self.editor_key(key, ctrl);
         } else {
             self.nav_key(key, ctrl);
@@ -716,9 +773,159 @@ impl App {
         self.set_status("posting", StatusKind::Info);
     }
 
-    fn identity_key(&mut self, key: KeyEvent) {
+    fn username_key(&mut self, key: KeyEvent, ctrl: bool) {
+        if key.code == KeyCode::Esc {
+            self.username_draft = None;
+            self.set_status("username registration cancelled", StatusKind::Info);
+            return;
+        }
+        if key.code == KeyCode::Enter {
+            if self.pending_account_action() {
+                return;
+            }
+            let Some(draft) = &self.username_draft else {
+                return;
+            };
+            let username = draft.text.clone();
+            if !(2..=32).contains(&username.len())
+                || !username
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            {
+                self.set_status(
+                    "username: 2-32 lowercase letters, digits or underscores",
+                    StatusKind::Error,
+                );
+            } else if self.require_connected() && self.signed_in() {
+                self.send(
+                    Request::RegisterUsername { username },
+                    Pending::RegisterUsername,
+                );
+                self.set_status(
+                    "approve username in your wallet; waiting for finality",
+                    StatusKind::Info,
+                );
+            }
+            return;
+        }
+        let Some(draft) = &mut self.username_draft else {
+            return;
+        };
         match key.code {
+            KeyCode::Char('u') if ctrl => draft.clear(),
+            KeyCode::Char('a') if ctrl => draft.home(),
+            KeyCode::Char('e') if ctrl => draft.end(),
+            KeyCode::Char(c) if !ctrl && draft.text.len() + c.len_utf8() <= 32 => {
+                draft.insert(c);
+            }
+            KeyCode::Backspace => draft.backspace(),
+            KeyCode::Delete => draft.delete(),
+            KeyCode::Left => draft.left(),
+            KeyCode::Right => draft.right(),
+            KeyCode::Home => draft.home(),
+            KeyCode::End => draft.end(),
+            _ => {}
+        }
+    }
+
+    fn identity_key(&mut self, key: KeyEvent) {
+        if self.confirm_forget {
+            match key.code {
+                KeyCode::Char('X') if !self.pending_account_action() => {
+                    self.confirm_forget = false;
+                    self.send(Request::IdentityForget, Pending::ForgetLocalData);
+                    self.set_status("removing old browser account data", StatusKind::Info);
+                }
+                KeyCode::Enter => {}
+                _ => {
+                    self.confirm_forget = false;
+                    self.set_status("removal cancelled", StatusKind::Info);
+                }
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Char('u') if self.hello.as_ref().is_some_and(|h| h.chain_backed) => {
+                if self.hello.as_ref().is_some_and(|h| !h.browser_account) {
+                    self.set_status(
+                        "claim usernames through your external root wallet",
+                        StatusKind::Info,
+                    );
+                    return;
+                }
+                if !self.require_connected() || self.pending_account_action() {
+                    return;
+                }
+                if !self.signed_in() {
+                    self.set_status(
+                        "connect your wallet before claiming a username",
+                        StatusKind::Error,
+                    );
+                } else if self
+                    .state
+                    .as_ref()
+                    .and_then(|s| s.identity.as_ref())
+                    .and_then(|i| i.username.as_ref())
+                    .is_some()
+                {
+                    self.set_status(
+                        "this wallet already owns a username; transfers are disabled",
+                        StatusKind::Info,
+                    );
+                } else {
+                    self.username_draft = Some(Draft::default());
+                    self.set_status(
+                        "claim a public username; account must be seven days old",
+                        StatusKind::Info,
+                    );
+                }
+            }
+            KeyCode::Up => self.identity_scroll = self.identity_scroll.saturating_sub(1),
+            KeyCode::Down => self.identity_scroll = self.identity_scroll.saturating_add(1),
+            KeyCode::PageUp => {
+                self.identity_scroll = self.identity_scroll.saturating_sub(self.pane_h.max(1))
+            }
+            KeyCode::PageDown => {
+                self.identity_scroll = self.identity_scroll.saturating_add(self.pane_h.max(1))
+            }
+            KeyCode::Home => self.identity_scroll = 0,
+            KeyCode::End => self.identity_scroll = usize::MAX,
+            KeyCode::Char('x') if self.hello.as_ref().is_some_and(|h| h.browser_account) => {
+                if self.require_connected() && !self.pending_account_action() {
+                    self.confirm_forget = true;
+                    self.identity_scroll = 0;
+                    self.set_status(
+                        "remove old browser account? type uppercase X to confirm",
+                        StatusKind::Info,
+                    );
+                }
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y')
+                if self.hello.as_ref().is_some_and(|h| h.browser_account) =>
+            {
+                if self.require_connected() {
+                    self.send(Request::IdentityCopy, Pending::CopyIdentity);
+                }
+            }
             KeyCode::Char('c') | KeyCode::Char('C') => {
+                if self
+                    .hello
+                    .as_ref()
+                    .is_some_and(|h| h.chain_backed && !h.browser_account)
+                {
+                    self.set_status(
+                        "use a wallet-approved credential for your existing chain identity",
+                        StatusKind::Info,
+                    );
+                    return;
+                }
+                if self.hello.as_ref().is_some_and(|h| h.browser_account) {
+                    self.set_status(
+                        "press Enter to connect your selected extension wallet",
+                        StatusKind::Info,
+                    );
+                    return;
+                }
                 if !self.require_connected() {
                     return;
                 }
@@ -731,7 +938,7 @@ impl App {
             }
             KeyCode::Char('s') | KeyCode::Char('S') => self.cycle_method(),
             KeyCode::Enter => {
-                if !self.require_connected() {
+                if !self.require_connected() || self.pending_account_action() {
                     return;
                 }
                 match self.selected_method() {
@@ -745,12 +952,17 @@ impl App {
                         self.set_status(format!("signing in with {method}"), StatusKind::Info);
                     }
                     None => {
-                        self.set_status("the agent offers no sign-in methods", StatusKind::Error)
+                        let message = if self.hello.as_ref().is_some_and(|h| h.browser_account) {
+                            "no wallet detected; install an extension or open in your phone wallet's browser"
+                        } else {
+                            "the agent offers no sign-in methods"
+                        };
+                        self.set_status(message, StatusKind::Error)
                     }
                 }
             }
             KeyCode::Char('o') | KeyCode::Char('O') => {
-                if !self.require_connected() {
+                if !self.require_connected() || self.pending_account_action() {
                     return;
                 }
                 if self.signed_in() {

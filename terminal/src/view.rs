@@ -237,141 +237,343 @@ fn irow_ctx(label: &str, value: &str, tone: Tone) -> TemplateContext {
     c
 }
 
-fn identity_rows(app: &App, width: usize) -> Vec<TemplateContext> {
-    let value_w = width.saturating_sub(14).max(4);
-    let t = |s: &str| text::truncate_width(&text::sanitize_line(s, 200), value_w);
+fn identity_rows(app: &mut App, width: usize, pane_h: usize) -> Vec<TemplateContext> {
+    let value_w = width.saturating_sub(15).max(1);
     let mut rows: Vec<(String, String, Tone)> = Vec::new();
-
-    let gateway = match (&app.link, &app.state) {
-        (LinkState::Unconfigured, _) => (String::from("n/a"), Tone::Dim),
-        (_, None) => (String::from("unknown"), Tone::Dim),
-        (_, Some(s)) => {
-            let status = if s.gateway.status.is_empty() {
-                "unknown"
-            } else {
-                s.gateway.status.as_str()
-            };
-            let tone = match status {
-                "online" => Tone::Ok,
-                "offline" => Tone::Bad,
-                "unconfigured" => Tone::Warn,
-                _ => Tone::Dim,
-            };
-            let mut v = status.to_string();
-            if let Some(url) = s.gateway.url.as_deref().filter(|u| !u.is_empty()) {
-                v.push(' ');
-                v.push_str(url);
-            }
-            (v, tone)
+    let browser = app.hello.as_ref().is_some_and(|h| h.browser_account);
+    let chain = app.hello.as_ref().is_some_and(|h| h.chain_backed);
+    if browser {
+        let identity = app.state.as_ref().and_then(|s| s.identity.as_ref());
+        if app.confirm_forget {
+            rows.push(("remove data?".into(), "Type uppercase X to permanently remove this site's old browser account key. Any other key cancels. Your extension wallet and published posts are not deleted. Old accounts may become inaccessible.".into(), Tone::Warn));
         }
-    };
-    rows.push((String::from("gateway"), gateway.0, gateway.1));
-
-    let agent = match (&app.link, &app.hello) {
-        (LinkState::Unconfigured, _) => (String::from("none configured"), Tone::Warn),
-        (LinkState::Connected, Some(h)) => {
-            (format!("{} (protocol {})", h.agent, h.protocol), Tone::Ok)
+        rows.push((
+            "Enter / o".into(),
+            "connect extension wallet / disconnect".into(),
+            Tone::Plain,
+        ));
+        rows.push((
+            "s".into(),
+            format!(
+                "choose wallet: {}",
+                app.selected_method()
+                    .unwrap_or_else(|| "none detected".into())
+            ),
+            Tone::Plain,
+        ));
+        if app.methods().is_empty() {
+            rows.push(("no wallet".into(), "Install an Ethereum wallet extension (MetaMask, Rabby, etc.). On phone, open this site in your wallet app's browser.".into(), Tone::Warn));
         }
-        (LinkState::Connected, None) => (String::from("handshaking"), Tone::Warn),
-        (LinkState::Connecting, _) => (String::from("connecting"), Tone::Warn),
-        (LinkState::Disconnected { .. }, _) => (String::from("disconnected"), Tone::Bad),
-    };
-    rows.push((String::from("agent"), agent.0, agent.1));
-
-    let identity = app.state.as_ref().and_then(|s| s.identity.as_ref());
-    match identity {
-        Some(i) => {
-            let mut v = i.short.clone();
-            if app.owner() {
-                v.push_str(" [owner]");
-            }
-            rows.push((String::from("identity"), v, Tone::Plain));
+        if chain {
+            rows.push(("authority".into(), "Nexnet blockchain. Public posts are permanent and readable by anyone. Never post private information here.".into(), Tone::Warn));
             rows.push((
-                String::from("username"),
-                i.username
-                    .clone()
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or_else(|| String::from("none")),
-                if i.username.as_deref().is_some_and(|u| !u.is_empty()) {
-                    Tone::Plain
-                } else {
-                    Tone::Dim
-                },
+                "username".into(),
+                identity
+                    .and_then(|i| i.username.clone())
+                    .unwrap_or_else(|| "not claimed".into()),
+                Tone::Plain,
+            ));
+            rows.push((
+                "u".into(),
+                "claim username on-chain (one per wallet, seven-day account age, no transfers)"
+                    .into(),
+                Tone::Plain,
             ));
         }
-        None => {
-            rows.push((String::from("identity"), String::from("none"), Tone::Dim));
-            rows.push((String::from("username"), String::from("none"), Tone::Dim));
+        rows.push((
+            "wallet".into(),
+            app.state
+                .as_ref()
+                .and_then(|s| s.wallet_address.clone())
+                .unwrap_or_else(|| "not connected".into()),
+            Tone::Plain,
+        ));
+        rows.push((
+            "y".into(),
+            "copy full public ID (safe to share)".into(),
+            Tone::Plain,
+        ));
+        rows.push((
+            "identity".into(),
+            identity.map_or("none yet", |i| i.short.as_str()).into(),
+            Tone::Plain,
+        ));
+        if let Some(i) = identity {
+            rows.push(("public ID".into(), i.id.clone(), Tone::Plain));
         }
-    }
-
-    let session = match app.state.as_ref().and_then(|s| s.session.as_ref()) {
-        Some(s) => match s.expires_at {
-            Some(at) => (
-                format!("{}, expires {}", s.method, text::datetime_utc(at)),
-                Tone::Ok,
-            ),
-            None => (format!("{}, no expiry", s.method), Tone::Ok),
-        },
-        None => (String::from("signed out"), Tone::Warn),
-    };
-    rows.push((String::from("session"), session.0, session.1));
-
-    let selected = app.selected_method();
-    let methods = app.methods();
-    let method_line = if methods.is_empty() {
-        (String::from("none offered"), Tone::Dim)
+        let session = app.state.as_ref().and_then(|s| s.session.as_ref());
+        rows.push((
+            "session".into(),
+            session.map_or("signed out".into(), |s| {
+                format!("signed in with {}", s.method)
+            }),
+            if session.is_some() {
+                Tone::Ok
+            } else {
+                Tone::Warn
+            },
+        ));
+        if let Some(at) = session.and_then(|s| s.expires_at) {
+            rows.push((
+                "sign in again".into(),
+                format!("after {}", text::datetime_utc(at)),
+                Tone::Plain,
+            ));
+        }
+        let signing = if chain {
+            "Your wallet signature authorizes a temporary posting key on Nexnet for up to 11 hours. No Ethereum transaction, token approval or seed phrase is required."
+        } else {
+            "Approve a sign-in message in your wallet. No transaction, token approval or seed phrase required."
+        };
+        rows.push(("signing".into(), signing.into(), Tone::Plain));
+        let owner = if app.owner() {
+            "you can post in Updates and Public"
+        } else if app.state.as_ref().and_then(|s| s.owner_configured) == Some(false) {
+            "no site owner configured; share your full public ID with the site admin"
+        } else if app.signed_in() {
+            "this account is not the site owner; you can post in Public"
+        } else {
+            "sign in to check owner access; Updates is owner-only"
+        };
+        rows.push(("owner access".into(), owner.into(), Tone::Plain));
+        rows.push((
+            "account key".into(),
+            "stays in your extension or phone wallet. The site keeps only a temporary session in memory.".into(),
+            Tone::Plain,
+        ));
+        rows.push(("same account".into(), "Connect the same wallet address on another browser or phone. Reloading signs you out; your wallet identity stays the same.".into(), Tone::Plain));
+        rows.push(("x".into(), "remove old browser account data (asks for confirmation). This cannot delete passkeys saved in your device's password manager.".into(), Tone::Warn));
+    } else if chain {
+        let identity = app.state.as_ref().and_then(|s| s.identity.as_ref());
+        let session = app.state.as_ref().and_then(|s| s.session.as_ref());
+        rows.push((
+            "authority".into(),
+            "Pinned Nexnet blockchain. Public posts are permanent and readable by anyone.".into(),
+            Tone::Warn,
+        ));
+        rows.push((
+            "Enter / o".into(),
+            "sign in with approved credential / sign out".into(),
+            Tone::Plain,
+        ));
+        rows.push((
+            "method".into(),
+            app.selected_method()
+                .unwrap_or_else(|| "none configured".into()),
+            Tone::Plain,
+        ));
+        if app.methods().is_empty() {
+            rows.push(("setup".into(), "Set NEXNET_IDENTITY and NEXNET_SSH_KEY on the agent. Your root wallet must approve that key on this chain first.".into(), Tone::Warn));
+        }
+        rows.push((
+            "public ID".into(),
+            identity.map_or("signed out".into(), |i| i.id.clone()),
+            Tone::Plain,
+        ));
+        rows.push((
+            "username".into(),
+            identity
+                .and_then(|i| i.username.clone())
+                .unwrap_or_else(|| "not claimed".into()),
+            Tone::Plain,
+        ));
+        rows.push((
+            "session".into(),
+            session.map_or("signed out".into(), |s| {
+                format!("signed in with {}", s.method)
+            }),
+            if session.is_some() {
+                Tone::Ok
+            } else {
+                Tone::Warn
+            },
+        ));
+        if let Some(at) = session.and_then(|s| s.expires_at) {
+            rows.push((
+                "sign in again".into(),
+                format!("after {}", text::datetime_utc(at)),
+                Tone::Plain,
+            ));
+        }
+        rows.push(("account".into(), "Your external wallet controls the identity. This agent creates no root wallet and keeps its posting key only in memory.".into(), Tone::Plain));
+        rows.push(("root changes".into(), "Claim usernames and manage credentials through your external wallet. An SSH sign-in cannot make those changes.".into(), Tone::Plain));
+        let owner = if app.owner() {
+            "you can post in Updates and Public"
+        } else if app.state.as_ref().and_then(|s| s.owner_configured) == Some(false) {
+            "no owner configured in chain genesis; Updates is closed"
+        } else {
+            "Updates is restricted to the owner recorded in chain genesis"
+        };
+        rows.push(("owner access".into(), owner.into(), Tone::Plain));
     } else {
-        let parts: Vec<String> = methods
-            .iter()
-            .map(|m| {
-                if Some(m) == selected.as_ref() {
-                    format!("[{m}]")
+        let gateway = match (&app.link, &app.state) {
+            (LinkState::Unconfigured, _) => (String::from("n/a"), Tone::Dim),
+            (_, None) => (String::from("unknown"), Tone::Dim),
+            (_, Some(s)) => {
+                let status = if s.gateway.status.is_empty() {
+                    "unknown"
                 } else {
-                    m.clone()
+                    s.gateway.status.as_str()
+                };
+                let tone = match status {
+                    "online" => Tone::Ok,
+                    "offline" => Tone::Bad,
+                    "unconfigured" => Tone::Warn,
+                    _ => Tone::Dim,
+                };
+                let mut v = status.to_string();
+                if let Some(url) = s.gateway.url.as_deref().filter(|u| !u.is_empty()) {
+                    v.push(' ');
+                    v.push_str(url);
                 }
+                (v, tone)
+            }
+        };
+        rows.push((String::from("gateway"), gateway.0, gateway.1));
+
+        let agent = match (&app.link, &app.hello) {
+            (LinkState::Unconfigured, _) => (String::from("none configured"), Tone::Warn),
+            (LinkState::Connected, Some(h)) => {
+                (format!("{} (protocol {})", h.agent, h.protocol), Tone::Ok)
+            }
+            (LinkState::Connected, None) => (String::from("handshaking"), Tone::Warn),
+            (LinkState::Connecting, _) => (String::from("connecting"), Tone::Warn),
+            (LinkState::Disconnected { .. }, _) => (String::from("disconnected"), Tone::Bad),
+        };
+        rows.push((String::from("agent"), agent.0, agent.1));
+
+        let identity = app.state.as_ref().and_then(|s| s.identity.as_ref());
+        match identity {
+            Some(i) => {
+                let mut v = i.short.clone();
+                if app.owner() {
+                    v.push_str(" [owner]");
+                }
+                rows.push((String::from("identity"), v, Tone::Plain));
+                rows.push((
+                    String::from("username"),
+                    i.username
+                        .clone()
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| String::from("none")),
+                    if i.username.as_deref().is_some_and(|u| !u.is_empty()) {
+                        Tone::Plain
+                    } else {
+                        Tone::Dim
+                    },
+                ));
+            }
+            None => {
+                rows.push((String::from("identity"), String::from("none"), Tone::Dim));
+                rows.push((String::from("username"), String::from("none"), Tone::Dim));
+            }
+        }
+
+        let session = match app.state.as_ref().and_then(|s| s.session.as_ref()) {
+            Some(s) => match s.expires_at {
+                Some(at) => (
+                    format!("{}, expires {}", s.method, text::datetime_utc(at)),
+                    Tone::Ok,
+                ),
+                None => (format!("{}, no expiry", s.method), Tone::Ok),
+            },
+            None => (String::from("signed out"), Tone::Warn),
+        };
+        rows.push((String::from("session"), session.0, session.1));
+
+        let selected = app.selected_method();
+        let methods = app.methods();
+        let method_line = if methods.is_empty() {
+            (String::from("none offered"), Tone::Dim)
+        } else {
+            let parts: Vec<String> = methods
+                .iter()
+                .map(|m| {
+                    if Some(m) == selected.as_ref() {
+                        format!("[{m}]")
+                    } else {
+                        m.clone()
+                    }
+                })
+                .collect();
+            (parts.join("  "), Tone::Plain)
+        };
+        rows.push((String::from("method"), method_line.0, method_line.1));
+        rows.push((String::new(), String::new(), Tone::Plain));
+
+        let connected = app.is_connected();
+        let has_identity = identity.is_some();
+        let signed_in = app.signed_in();
+        let tone = |ok: bool| if ok { Tone::Plain } else { Tone::Dim };
+        rows.push((
+            String::from("c"),
+            String::from("create identity (only when none)"),
+            tone(connected && !has_identity),
+        ));
+        rows.push((
+            String::from("s"),
+            String::from("select sign-in method"),
+            tone(!methods.is_empty()),
+        ));
+        rows.push((
+            String::from("Enter"),
+            String::from("sign in with selected method"),
+            tone(connected && !methods.is_empty()),
+        ));
+        rows.push((
+            String::from("o"),
+            String::from("sign out"),
+            tone(connected && signed_in),
+        ));
+        return rows
+            .into_iter()
+            .map(|(label, value, tone)| {
+                irow_ctx(
+                    &label,
+                    &text::truncate_width(&text::sanitize_line(&value, 200), value_w),
+                    tone,
+                )
             })
             .collect();
-        (parts.join("  "), Tone::Plain)
-    };
-    rows.push((String::from("method"), method_line.0, method_line.1));
-    rows.push((String::new(), String::new(), Tone::Plain));
-
-    let connected = app.is_connected();
-    let has_identity = identity.is_some();
-    let signed_in = app.signed_in();
-    let tone = |ok: bool| if ok { Tone::Plain } else { Tone::Dim };
-    rows.push((
-        String::from("c"),
-        String::from("create identity (only when none)"),
-        tone(connected && !has_identity),
-    ));
-    rows.push((
-        String::from("s"),
-        String::from("select sign-in method"),
-        tone(!methods.is_empty()),
-    ));
-    rows.push((
-        String::from("Enter"),
-        String::from("sign in with selected method"),
-        tone(connected && !methods.is_empty()),
-    ));
-    rows.push((
-        String::from("o"),
-        String::from("sign out"),
-        tone(connected && signed_in),
-    ));
-
-    rows.into_iter()
-        .map(|(l, v, tone)| irow_ctx(&l, &t(&v), tone))
+    }
+    let wrapped: Vec<_> = rows
+        .into_iter()
+        .flat_map(|(label, value, tone)| {
+            text::wrap(&text::sanitize_line(&value, 256), value_w)
+                .into_iter()
+                .enumerate()
+                .map(move |(line, value)| {
+                    irow_ctx(if line == 0 { &label } else { "" }, &value, tone)
+                })
+        })
+        .collect();
+    app.identity_scroll = app
+        .identity_scroll
+        .min(wrapped.len().saturating_sub(pane_h));
+    wrapped
+        .into_iter()
+        .skip(app.identity_scroll)
+        .take(pane_h)
         .collect()
 }
 
 fn hints(app: &App, width: usize) -> String {
-    let s = if app.editing {
+    let s = if app.username_draft.is_some() {
+        String::from("Enter claim  Esc cancel  Ctrl+U clear")
+    } else if app.editing {
         String::from("Enter send  Esc leave editor  Ctrl+U clear")
     } else if app.page == Page::Identity {
-        String::from("c create  s method  Enter sign in  o sign out  Tab next  q quit")
+        if app.hello.as_ref().is_some_and(|h| h.browser_account) {
+            if app.hello.as_ref().is_some_and(|h| h.chain_backed) {
+                String::from("Enter connect  u username  s wallet  o disconnect  Up/Dn scroll")
+            } else {
+                String::from("Enter connect  s wallet  o disconnect  x remove data  Up/Dn scroll")
+            }
+        } else if app.hello.as_ref().is_some_and(|h| h.chain_backed) {
+            String::from("Enter sign in  o sign out  Up/Dn scroll  Tab next  q quit")
+        } else {
+            String::from("c create  s method  Enter sign in  o sign out  Tab next  q quit")
+        }
     } else {
         let scrolled = app
             .page
@@ -470,12 +672,27 @@ pub fn build_context(app: &mut App, area: Rect) -> TemplateContext {
         None => Vec::new(),
     };
     ctx.set("rows", TemplateValue::List(rows));
-    ctx.set("irows", TemplateValue::List(identity_rows(app, width)));
+    let irows = if app.page == Page::Identity {
+        identity_rows(app, width, pane_h)
+    } else {
+        Vec::new()
+    };
+    ctx.set("irows", TemplateValue::List(irows));
 
-    let editing = app.editing && app.page.channel().is_some();
+    let editing = app.username_draft.is_some() || (app.editing && app.page.channel().is_some());
     ctx.set("editing", editing);
-    let draft = app.active_draft().cloned().unwrap_or_default();
-    let counter = format!("{}/{}", draft.text.len(), MAX_BODY_BYTES);
+    let draft = app
+        .username_draft
+        .as_ref()
+        .or_else(|| app.active_draft())
+        .cloned()
+        .unwrap_or_default();
+    let limit = if app.username_draft.is_some() {
+        32
+    } else {
+        MAX_BODY_BYTES
+    };
+    let counter = format!("{}/{}", draft.text.len(), limit);
     let avail = width.saturating_sub(2 + counter.len() + 1);
     let flat_draft = draft.text.clone();
     let (before, cur, after) = text::editor_window(&flat_draft, draft.cursor, avail);

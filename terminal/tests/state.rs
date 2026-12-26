@@ -671,11 +671,127 @@ fn sign_in_gets_the_longer_interactive_deadline() {
     let secs = std::time::Duration::from_secs;
     let t = std::time::Instant::now();
     app.expire_requests(t + secs(30), secs(20), secs(120));
-    assert!(app.pending_signin());
+    assert!(app.pending_account_action());
     app.expire_requests(t + secs(125), secs(20), secs(120));
-    assert!(!app.pending_signin());
+    assert!(!app.pending_account_action());
 }
 
 fn key_enter(app: &mut App) {
     app.handle_key(key(KeyCode::Enter));
+}
+
+#[test]
+fn browser_account_uses_selected_extension_and_confirms_local_removal() {
+    let mut app = App::new(true);
+    app.on_link_up();
+    app.take_outbox();
+    app.on_line(r#"{"id":1,"ok":true,"result":{"agent":"nexnet-agent","protocol":1,"methods":[],"browserAccount":true}}"#);
+    ch(&mut app, '3');
+    key_enter(&mut app);
+    assert!(outbox(&mut app).is_empty());
+    assert!(app.status.text.contains("no wallet detected"));
+    app.on_line(r#"{"id":1,"ok":true,"result":{"agent":"nexnet-agent","protocol":1,"methods":["MetaMask","Rabby"],"browserAccount":true}}"#);
+    // Refresh via the public handshake rather than editing private app state.
+    app.on_link_up();
+    let refresh = outbox(&mut app);
+    let id = refresh.iter().find(|v| v["cmd"] == "hello").unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.on_line(&ok(id, r#"{"agent":"nexnet-agent","protocol":1,"methods":["MetaMask","Rabby"],"browserAccount":true}"#));
+    ch(&mut app, 's');
+    key_enter(&mut app);
+    let connect = outbox(&mut app);
+    assert_eq!(connect[0]["method"], "Rabby");
+    key_enter(&mut app);
+    assert!(outbox(&mut app).is_empty(), "one prompt at a time");
+    app.on_line(&err(connect[0]["id"].as_u64().unwrap(), "invalid"));
+    assert!(!app.signed_in());
+    assert!(
+        outbox(&mut app).is_empty(),
+        "cancellation cannot create a browser account"
+    );
+    ch(&mut app, 'x');
+    key_enter(&mut app);
+    assert!(
+        outbox(&mut app).is_empty(),
+        "mobile Enter cannot confirm deletion"
+    );
+    ch(&mut app, 'n');
+    ch(&mut app, 'X');
+    assert!(
+        outbox(&mut app).is_empty(),
+        "cancelled deletion stays cancelled"
+    );
+    ch(&mut app, 'x');
+    ch(&mut app, 'X');
+    let removal = outbox(&mut app);
+    assert_eq!(removal[0]["cmd"], "identity.forget");
+    app.on_line(&ok(
+        removal[0]["id"].as_u64().unwrap(),
+        &state_json(false, false),
+    ));
+    ch(&mut app, 'y');
+    assert_eq!(outbox(&mut app)[0]["cmd"], "identity.copy");
+}
+
+#[test]
+fn mobile_signout_followed_by_enter_does_not_sign_back_in() {
+    let mut app = connected(false, true);
+    ch(&mut app, '3');
+    ch(&mut app, 'o');
+    key_enter(&mut app);
+    let sent = outbox(&mut app);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["cmd"], "signout");
+}
+
+#[test]
+fn chain_username_claim_validates_keeps_rejected_input_and_waits_for_finality() {
+    let mut app = App::new(true);
+    app.on_link_up();
+    outbox(&mut app);
+    app.on_line(&ok(1, r#"{"agent":"chain","protocol":1,"methods":["MetaMask"],"browserAccount":true,"chainBacked":true}"#));
+    app.on_line(&state_event(false, false));
+    ch(&mut app, '3');
+    ch(&mut app, 'u');
+    assert!(app.username_draft.is_none());
+    app.on_line(&state_event(false, true));
+    ch(&mut app, 'u');
+    type_str(&mut app, "A");
+    key_enter(&mut app);
+    assert!(outbox(&mut app).is_empty());
+    assert!(app.status.text.contains("2-32"));
+    app.handle_key(key(KeyCode::Backspace));
+    app.handle_paste("my_name");
+    key_enter(&mut app);
+    let sent = outbox(&mut app);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["cmd"], "username.register");
+    assert_eq!(sent[0]["username"], "my_name");
+    assert!(app.pending_account_action());
+    assert!(!app.status.text.contains("finalized"));
+    key_enter(&mut app);
+    assert!(outbox(&mut app).is_empty(), "one wallet prompt at a time");
+    app.on_line(&err(sent[0]["id"].as_u64().unwrap(), "invalid"));
+    assert_eq!(app.username_draft.as_ref().unwrap().text, "my_name");
+    key_enter(&mut app);
+    let retry = outbox(&mut app);
+    let named = state_json(false, true).replace("\"username\":null", "\"username\":\"my_name\"");
+    app.on_line(&ok(retry[0]["id"].as_u64().unwrap(), &named));
+    assert!(app.username_draft.is_none());
+    assert!(app.status.text.contains("finalized"));
+    ch(&mut app, 'u');
+    assert!(app.username_draft.is_none(), "one name per wallet");
+    app.on_line(&state_event(false, true));
+    ch(&mut app, 'u');
+    app.handle_paste(&"x".repeat(40));
+    assert_eq!(app.username_draft.as_ref().unwrap().text.len(), 32);
+    app.handle_key(key(KeyCode::Esc));
+    assert!(outbox(&mut app).is_empty(), "Escape never submits");
+    ch(&mut app, 'u');
+    app.on_line(&state_event(false, false));
+    assert!(
+        app.username_draft.is_none(),
+        "wallet disconnect closes the claim editor"
+    );
 }

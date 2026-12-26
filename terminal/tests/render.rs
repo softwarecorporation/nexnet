@@ -265,3 +265,115 @@ fn rgb_theme_colors_reach_the_buffer() {
         .unwrap();
     assert_eq!(tab_cell.bg, Color::Rgb(0x7e, 0xa6, 0xe8));
 }
+
+#[test]
+fn browser_identity_explains_sessions_and_owner_without_hiding_public_id() {
+    let public_id = "0123456789abcdef".repeat(4);
+    for (width, height, chain) in [
+        (120, 36, false),
+        (80, 24, false),
+        (40, 12, false),
+        (120, 36, true),
+        (80, 24, true),
+        (40, 12, true),
+    ] {
+        let mut app = App::new(true);
+        app.on_link_up();
+        app.take_outbox();
+        app.on_line(&serde_json::json!({"id":1,"ok":true,"result":{"agent":"nexnet-agent","protocol":1,"methods":["MetaMask","Rabby"],"browserAccount":true,"chainBacked":chain}}).to_string());
+        app.on_line(&format!(r#"{{"event":"state","state":{{"identity":{{"id":"{public_id}","short":"0x0123...cdef"}},"walletAddress":"0x0123456789abcdef0123456789abcdef01234567","session":{{"method":"extension wallet","expiresAt":1790000000000}},"owner":false,"ownerConfigured":false}}}}"#));
+        app.page = Page::Identity;
+        let top = render(&mut app, width, height);
+        assert!(top.contains("connect"), "{top}");
+        let mut values = String::new();
+        for _ in 0..80 {
+            let out = render(&mut app, width, height);
+            for row in out.lines().skip(1).take(height as usize - 4) {
+                values.push_str(&row.chars().skip(14).collect::<String>());
+            }
+            app.handle_key(key(KeyCode::Down));
+        }
+        let compact: String = values.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains(&public_id),
+            "ID clipped at {width}: {values}"
+        );
+        for phrase in [
+            "0x0123456789abcdef0123456789abcdef01234567",
+            "nositeownerconfigured",
+            "onlyatemporarysessioninmemory",
+        ] {
+            assert!(
+                compact.contains(phrase),
+                "missing {phrase} at {width}: {values}"
+            );
+        }
+        if chain {
+            for phrase in [
+                "Nexnetblockchain",
+                "Publicpostsarepermanent",
+                "temporarypostingkeyonNexnetforupto11hours",
+            ] {
+                assert!(
+                    compact.contains(phrase),
+                    "missing {phrase} at {width}: {values}"
+                );
+            }
+            app.handle_key(key(KeyCode::Char('u')));
+            app.handle_paste("max_carter");
+            let editing = render(&mut app, width, height);
+            assert!(editing.contains("max_carter"), "{editing}");
+            assert!(editing.contains("10/32"), "{editing}");
+            assert!(editing.contains("Enter claim"), "{editing}");
+            app.handle_key(key(KeyCode::Esc));
+            assert!(!render(&mut app, width, height).contains("10/32"));
+        }
+    }
+}
+
+#[test]
+fn native_chain_identity_explains_credentials_without_offering_a_local_wallet() {
+    for (width, height) in [(80, 24), (40, 12)] {
+        let mut app = App::new(true);
+        app.on_link_up();
+        app.take_outbox();
+        app.on_line(r#"{"id":1,"ok":true,"result":{"agent":"chain","protocol":1,"methods":["ssh"],"chainBacked":true}}"#);
+        app.on_line(&format!(
+            r#"{{"event":"state","state":{}}}"#,
+            state_json(false, true)
+        ));
+        app.page = Page::Identity;
+        let mut values = String::new();
+        for _ in 0..80 {
+            let out = render(&mut app, width, height);
+            assert!(!out.contains("c create"));
+            assert!(!out.contains("create identity"));
+            for row in out.lines().skip(1).take(height as usize - 4) {
+                values.push_str(&row.chars().skip(14).collect::<String>());
+            }
+            app.handle_key(key(KeyCode::Down));
+        }
+        let compact: String = values.chars().filter(|c| !c.is_whitespace()).collect();
+        for phrase in [
+            "PinnedNexnetblockchain",
+            "sign in with approved credential",
+            "creates no root wallet",
+            "An SSH sign-in cannot make those changes",
+        ] {
+            let expected: String = phrase.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(
+                compact.contains(&expected),
+                "missing {phrase} at {width}: {values}"
+            );
+        }
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Char('u')));
+        assert!(app.take_outbox().is_empty());
+        assert!(app.username_draft.is_none());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app
+            .take_outbox()
+            .iter()
+            .any(|line| line.contains(r#""method":"ssh""#)));
+    }
+}

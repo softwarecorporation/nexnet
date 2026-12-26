@@ -78,6 +78,7 @@ pasted newline (a space) instead of Send. A deliberate Enter still sends.
 | `s` (Identity)                               | Cycle the sign-in method among those the agent offers (default `wallet`) |
 | `Enter` (Identity)                           | Sign in with the selected method                                         |
 | `o` (Identity)                               | Sign out                                                                 |
+| `u` (chain-backed Identity)                  | Claim a username with the connected wallet                               |
 | `q`                                          | Quit (plain text while editing)                                          |
 | `Ctrl+C`                                     | Quit from anywhere                                                       |
 
@@ -86,6 +87,23 @@ Identity (3) and the draft is kept. The same holds for `rate_limited`,
 `forbidden`, `revoked`, `unauthenticated`, `offline` and every other error.
 Drafts are capped at 2000 bytes with a visible counter. Times are shown in UTC.
 Agent-supplied text has control characters stripped before display.
+
+With a chain-backed browser host, Identity lists detected external wallets,
+the connected wallet address, public ID, and temporary session. It warns that
+public blockchain posts are permanent. Press `u` to enter a username, then
+Enter to request wallet approval. Escape cancels the editor. A rejected claim
+keeps the input. Success appears only after chain finality. The chain requires
+a seven-day-old account and permits one username per wallet with no transfers.
+
+Press `y` to copy the public ID. Press `x`, then uppercase `X`, to remove old
+browser account data. Neither action deletes the external wallet. These controls
+appear only when the host advertises browser-account support.
+
+With a native chain agent, Identity offers sign-in through the configured,
+wallet-approved credential. It does not offer local wallet creation, browser
+data removal, or username claims. Root changes stay in the external wallet.
+The full public identity and session expiry remain available in the scrollable
+Identity page. See the [native chain configuration](../docs/terminal-agent.md#chain-backed-native-agent).
 
 ## Layout
 
