@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'"
+  />
+  <title>Nexnet two-room offline fixture</title>
+  <style>
+    body {
+      margin: 24px;
+      font:
+        16px/1.5 system-ui,
+        sans-serif;
+    }
+    .rooms {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+      gap: 24px;
+    }
+    h1 {
+      font-size: 24px;
+    }
+    a {
+      display: inline-block;
+    }
+    a:focus-visible,
+    h1:focus-visible {
+      outline: 2px solid currentColor;
+      outline-offset: 3px;
+      scroll-margin-block: 6px;
+    }
+  </style>
+  <main>
+    <h1 id="rooms-title" tabindex="-1">Two independent Nexnet rooms</h1>
+    <p>
+      Offline test fixture. Synthetic read-only history, no wallets or network.
+      <a href="#workshop">Skip to #workshop</a>
+    </p>
+    <div class="rooms">
+      <div id="garden"></div>
+      <div id="workshop"></div>
+    </div>
+    <p><a href="#rooms-title">Back to top</a></p>
+    <pre id="receipt" role="status"></pre>
+  </main>
+  <!-- The verifier replaces this with the independently bundled host application. -->
+  <script type="module" src="./main.js"></script>
+</html>

@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@nexnet/chain": ["../chain/src/client.ts"],
+      "@nexnet/chain/protocol": ["../chain/src/protocol.ts"],
+      "@nexnet/crypto": ["../crypto/src/index.ts"],
+      "@nexnet/protocol": ["../protocol/src/index.ts"],
+      "@nexnet/types": ["../types/src/index.ts"]
+    }
+  },
+  "include": ["src/browser.ts"]
+}

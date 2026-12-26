@@ -1,0 +1,25 @@
+{
+  "name": "@nexnet/rooms",
+  "version": "0.0.1",
+  "type": "module",
+  "license": "ISC",
+  "exports": {
+    ".": "./src/index.ts",
+    "./embed": "./src/embed.ts",
+    "./browser": "./src/browser.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "bun build.ts",
+    "verify:distribution": "bun verify-distribution.ts",
+    "verify:embed": "bun verify-distribution.ts --browser"
+  },
+  "dependencies": {
+    "@nexnet/chain": "workspace:*",
+    "@nexnet/crypto": "workspace:*",
+    "@nexnet/protocol": "workspace:*",
+    "viem": "2.58.15",
+    "zod": "3.25.76"
+  }
+}
