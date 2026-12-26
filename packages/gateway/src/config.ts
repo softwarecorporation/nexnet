@@ -20,7 +20,7 @@ export function configFromEnv(env: Record<string, string | undefined>): GatewayC
   const mode = env.NEXNET_MODE;
   if (mode === "chain") {
     throw new ConfigError(
-      "NEXNET_MODE=chain needs NEXNET_CHAIN_ENDPOINT and NEXNET_CHAIN_CHECKPOINT and a chain client; no chain client exists yet",
+      "NEXNET_MODE=chain is unavailable: the gateway's passkey, SSH and posting APIs are not connected to @nexnet/chain",
     );
   }
   if (mode !== "dev-chain") {

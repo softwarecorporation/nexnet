@@ -1,0 +1,29 @@
+{
+  "name": "@nexnet/chain",
+  "version": "0.0.1",
+  "type": "module",
+  "license": "ISC",
+  "exports": {
+    ".": "./src/client.ts",
+    "./node": "./src/node.ts",
+    "./protocol": "./src/protocol.ts",
+    "./consensus": "./src/consensus.ts",
+    "./consensus/node": "./src/consensus-node.ts",
+    "./consensus/network": "./src/consensus-network.ts",
+    "./committee": "./src/committee-node.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "start": "bun src/main.ts",
+    "start:committee": "bun src/committee-main.ts"
+  },
+  "dependencies": {
+    "@nexnet/crypto": "workspace:*",
+    "@nexnet/protocol": "workspace:*",
+    "@nexnet/types": "workspace:*",
+    "@simplewebauthn/server": "13.2.2",
+    "viem": "2.58.15",
+    "zod": "3.25.76"
+  }
+}
