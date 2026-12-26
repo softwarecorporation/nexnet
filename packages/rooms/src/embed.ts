@@ -29,7 +29,7 @@ export function mountNexnetRoom(host: HTMLElement, options: RoomOptions) {
     textarea,input,select{padding:10px;min-width:0;width:100%}select option{background:var(--nexnet-background,#101820)}textarea{display:block;resize:vertical;min-height:90px}
     .history{height:320px;overflow:auto;overscroll-behavior-x:contain;padding:16px;scrollbar-gutter:stable}ol{list-style:none;padding:0;margin:0}li+li{margin-top:18px}
     .author{color:var(--nexnet-focus,#97d4e2);overflow-wrap:anywhere}time{color:var(--nexnet-muted,#a5bac0);font-size:12px;margin-left:12px}li p{white-space:pre-wrap;overflow-wrap:anywhere}
-    .muted,.notice{color:var(--nexnet-muted,#a5bac0);font-size:12px}.notice{margin-top:10px;min-height:19px}.error{color:#ffb9aa}.account{overflow-wrap:anywhere;margin-bottom:12px}
+    .muted,.notice{color:var(--nexnet-muted,#a5bac0);font-size:12px}.notice{margin-top:10px;min-height:19px;scroll-margin-block:6px}.error{color:#ffb9aa}.account{overflow-wrap:anywhere;margin-bottom:12px}
     footer{border-top:1px solid var(--nexnet-border,#435960)}.actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px}.actions p{flex:1;min-width:130px}
     details{border-top:1px solid var(--nexnet-border,#435960)}summary{cursor:pointer;min-height:28px}label{display:block;margin:10px 0 6px}.name-form{display:flex;gap:8px;flex-wrap:wrap}.name-form input{flex:1;min-width:120px}
     .passkeys summary,.passkeys input,.passkeys select{min-height:44px}
@@ -39,9 +39,9 @@ export function mountNexnetRoom(host: HTMLElement, options: RoomOptions) {
     <header><h2 id="room-title"></h2><button type="button" class="connect">Connect wallet</button></header>
     <div class="history" tabindex="0" role="log" aria-live="polite" aria-relevant="additions"><p class="empty muted">Loading verified history…</p><ol></ol></div>
     <footer><p class="account muted">Read freely. Connect your wallet to post.</p>
-      <form class="post-form"><label for="post">Message</label><textarea id="post" required maxlength="2000" disabled placeholder="Connect your wallet to write"></textarea>
+      <form class="post-form"><label for="post">Message</label><textarea id="post" required aria-errormessage="notice" disabled placeholder="Connect your wallet to write"></textarea>
       <div class="actions"><p class="muted">Posts are public and permanent. No edits or unsend.</p><button class="send" disabled>Post message</button><button type="button" class="retry" id="refresh" aria-labelledby="refresh room-title">Refresh</button></div></form>
-      <p class="notice" role="status" aria-live="polite" aria-atomic="true"></p>
+      <p id="notice" class="notice" role="status" aria-live="polite" aria-atomic="true"></p>
     </footer>
     <details><summary id="username-summary" aria-labelledby="username-summary room-title">Your username</summary><p class="muted">One per wallet. Available after seven days. Your wallet approves the claim.</p><form class="name-form"><label for="username">Username</label><input id="username" pattern="[a-z0-9_]{2,32}" minlength="2" maxlength="32" required autocomplete="off" disabled><button class="claim" disabled>Claim username</button></form></details>
     <details class="passkeys" hidden><summary>Passkey sign-in</summary>
@@ -121,7 +121,9 @@ export function mountNexnetRoom(host: HTMLElement, options: RoomOptions) {
     const connected = session !== null;
     connect.disabled = busy || (!connected && !options.wallet);
     connect.textContent = connected ? "Disconnect" : "Connect wallet";
-    input.disabled = send.disabled = busy || !connected;
+    input.disabled = !connected;
+    input.readOnly = busy;
+    send.disabled = busy || !connected;
     name.disabled = claim.disabled = busy || !session?.canManageIdentity;
     input.placeholder = connected ? "Write to the room" : "Sign in to write";
     identityInput.disabled = passkeySelect.disabled = busy;
@@ -144,6 +146,7 @@ export function mountNexnetRoom(host: HTMLElement, options: RoomOptions) {
 
   const announce = (message: string, isError = false) => {
     if (destroyed) return;
+    input.ariaInvalid = null;
     notice.classList.toggle("error", isError);
     if (notice.textContent !== message) notice.textContent = message;
   };
@@ -290,13 +293,38 @@ export function mountNexnetRoom(host: HTMLElement, options: RoomOptions) {
     }
     void refresh();
   };
+  input.oninput = () => {
+    if (input.ariaInvalid) announce("");
+  };
   postForm.onsubmit = (event) => {
     event.preventDefault();
+    if (destroyed || send.disabled) return;
+    const text = input.value;
+    // maxlength counts UTF-16 units and silently truncates pasted drafts.
+    const bytes = new TextEncoder().encode(text).length;
+    if (!text.trim() || bytes > 2000) {
+      historyNotice = false;
+      announce(
+        bytes > 2000
+          ? `This message uses ${bytes.toLocaleString("en-US")} UTF-8 bytes. The limit is 2,000.`
+          : "Write a message before posting.",
+        true,
+      );
+      input.ariaInvalid = "true";
+      input.focus();
+      notice.scrollIntoView({ block: "nearest", inline: "nearest" });
+      return;
+    }
+    // Move focus before disabling the button, never after a delayed reply.
+    if (send.matches(":focus-visible")) input.focus();
     void act(async () => {
       if (!session) return;
-      await session.post(room, input.value);
+      announce("Posting…");
+      notice.scrollIntoView({ block: "nearest", inline: "nearest" });
+      await session.post(room, text);
+      if (destroyed) return;
       input.value = "";
-      notice.textContent = "Posted to the chain.";
+      announce("Posted to the chain.");
     });
   };
   nameForm.onsubmit = (event) => {

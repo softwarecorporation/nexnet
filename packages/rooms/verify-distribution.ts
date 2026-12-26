@@ -19,7 +19,7 @@ async function run(command: string[], cwd: string): Promise<string> {
   return output;
 }
 
-async function verifyKeyboard(browser: (...args: string[]) => Promise<string>) {
+async function verifyAccessibility(browser: (...args: string[]) => Promise<string>) {
   const snapshot = await browser("snapshot");
   for (const room of ["garden", "workshop"]) {
     for (const name of [
@@ -45,22 +45,29 @@ async function verifyKeyboard(browser: (...args: string[]) => Promise<string>) {
   console.log(
     `Distinct room names in Chromium. axe ${audit.axeVersion}: no violations, incomplete: ${JSON.stringify(audit.incomplete)}`,
   );
+}
 
+async function verifyKeys(browser: (...args: string[]) => Promise<string>, scenario: "keyboard" | "composer") {
   const step = z.discriminatedUnion("done", [
     z.object({
       done: z.literal(false),
       value: z.union([
-        z.enum(["Tab", "Shift+Tab", "Enter", "Space"]),
+        z.enum(["Tab", "Shift+Tab", "Enter", "Space", "audit"]),
+        z.object({ insert: z.string().min(1) }),
         z.object({ room: z.enum(["garden", "workshop"]), status: z.string().min(1) }),
       ]),
     }),
     z.object({ done: z.literal(true), value: z.array(z.string()) }),
   ]);
   for (;;) {
-    const result = step.parse(JSON.parse(await browser("eval", "globalThis.twoRoomFixture.keyboard.next()")));
+    const result = step.parse(JSON.parse(await browser("eval", `globalThis.twoRoomFixture.${scenario}.next()`)));
     if (result.done) return result.value;
-    if (typeof result.value === "string") {
+    if (result.value === "audit") {
+      await verifyAccessibility(browser);
+    } else if (typeof result.value === "string") {
       await browser("press", result.value);
+    } else if ("insert" in result.value) {
+      await browser("keyboard", "inserttext", result.value.insert);
     } else {
       const { room, status } = result.value;
       const tree = await browser("snapshot");
@@ -246,7 +253,7 @@ try {
           lib: ["esnext", "dom"],
           types: [],
         },
-        files: ["host/main.ts", "host/check.ts", "host/keyboard.ts", "host/touch.ts"],
+        files: ["host/main.ts", "host/check.ts", "host/keyboard.ts", "host/touch.ts", "host/composer.ts"],
       }),
     );
     await run(
@@ -299,9 +306,15 @@ try {
         if (output) await browser("screenshot", "--full", join(output, `two-rooms-${width}.png`));
         await browser("reload");
         await browser("wait", "--fn", "!!globalThis.twoRoomFixture");
-        const checks = await verifyKeyboard(browser);
+        await verifyAccessibility(browser);
+        const checks = await verifyKeys(browser, "keyboard");
         console.log(`${width}px: ${checks.length} keyboard checks passed:\n${checks.join("\n")}`);
         if (output) await browser("screenshot", "--full", join(output, `two-rooms-focus-${width}.png`));
+        if (width === 390) await browser("set", "viewport", "390", "844", "2");
+        await browser("reload");
+        await browser("wait", "--fn", "!!globalThis.twoRoomFixture");
+        const composer = await verifyKeys(browser, "composer");
+        console.log(`${width}px: ${composer.length} composer checks passed:\n${composer.join("\n")}`);
       }
       await verifyTouch(browser, pathToFileURL(page).href);
       console.log("Offline independent host passed two-room isolation and teardown/remount in Chromium");

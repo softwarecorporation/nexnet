@@ -1,5 +1,6 @@
 import { mountNexnetRoom } from "@nexnet/rooms/embed";
 import type { RoomPost } from "@nexnet/rooms";
+import { composer } from "./composer.js";
 import { keyboard } from "./keyboard.js";
 import { MockChain, garden, gardenChain, gardenHost, post, workshop, workshopChain, workshopHost } from "./main.js";
 import { touch } from "./touch.js";
@@ -122,4 +123,4 @@ export async function verify(): Promise<string[]> {
   }
 }
 
-Object.assign(globalThis, { twoRoomFixture: { verify, keyboard: keyboard(), touch: touch() } });
+Object.assign(globalThis, { twoRoomFixture: { verify, keyboard: keyboard(), touch: touch(), composer: composer() } });

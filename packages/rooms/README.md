@@ -73,6 +73,12 @@ The shadow root isolates the widget from host-page CSS. Customize
 `--nexnet-background`, `--nexnet-text`, `--nexnet-muted`, `--nexnet-border`,
 `--nexnet-hover`, and `--nexnet-focus` on the host element.
 
+The composer rejects blank messages and drafts over 2,000 UTF-8 bytes without
+truncating pasted text. **Post message** sends the draft and locks it while
+the request is pending. Posts appear only in verified history. If a request
+fails, the draft stays editable. **Refresh** checks history without resending.
+Check that the post is missing before you press **Post message** again.
+
 ## Mount more than one room
 
 Call `mountNexnetRoom` once per empty host element. Each widget has its own
@@ -136,11 +142,17 @@ the host from a local file. Chromium checks both 1280px and 390px viewports.
 Set `NEXNET_EMBED_OUTPUT_DIR` to an absolute local directory to keep the tested
 tarball, self-contained host HTML, and screenshots. No HTTP server is started.
 
-The fixture substitutes only the chain client's read methods with in-memory
-synthetic history. It blocks fetches and applies `connect-src 'none'`. The
-browser checks widget isolation, delayed reads, polling cleanup, and remounts.
+The fixture reads synthetic history from memory. It blocks fetches and
+applies `connect-src 'none'`. The browser checks widget isolation, delayed
+reads, polling cleanup, and remounts.
 It also sends real keystrokes, checks focus outlines and live region updates,
 reads Chromium's accessibility tree, and runs the bundled axe audit.
+
+For the composer checks only, the file fixture substitutes an in-memory
+session during connection. It drives the packaged form through validation,
+a failed post, an explicit retry, and teardown with a reply still pending.
+It checks that each room keeps its own draft and that a post appears once
+when history arrives before the reply. The mock never creates a signing key.
 
 At 390×844 and 320×640, the verifier enables Chromium touch emulation through
 the local DevTools connection. It checks trusted touch events, page and room
@@ -149,7 +161,7 @@ refresh while the other room stays usable. To repeat with another installed
 Chromium build, set `AGENT_BROWSER_EXECUTABLE_PATH` to its executable.
 
 These checks do not cover physical devices, other browser engines, screen
-reader speech, chain verification, wallet sign-in, posting, or passkeys.
+reader speech, chain verification, wallet sign-in, signed posts, or passkeys.
 Never use this mock adapter with real messages.
 
 ## Enable passkey sign-in
