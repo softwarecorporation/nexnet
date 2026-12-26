@@ -206,7 +206,7 @@ async function postFromKeyboard(view: Awaited<ReturnType<typeof openFirstChat>>,
   const deadline = Date.now() + 8000;
   while (!room("general").messages.at(-1)?.delivered && Date.now() < deadline) await Bun.sleep(10);
   const post = room("general").messages.at(-1);
-  assert.ok(post?.delivered, post?.error);
+  assert.ok(post?.delivered, post?.error ?? "the keyboard post was not confirmed");
   assert.equal(submissions, before + 1);
   await view.flush();
   const frame = view.captureCharFrame();
@@ -418,7 +418,7 @@ try {
       );
     } else {
       assert.equal(reader.messages("general").length, 2);
-      assert.equal(result.delivered, true, result.error);
+      assert.equal(result.delivered, true, result.error ?? "the included post was not reconciled");
       assert.equal(result.id, reader.messages("general")[1].id);
       assert.deepEqual(room("dev").messages, []);
     }

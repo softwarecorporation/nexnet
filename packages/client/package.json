@@ -24,7 +24,8 @@
   },
   "devDependencies": {
     "@nexnet/rooms": "workspace:*",
-    "bun-types": "^1.4.2"
+    "bun-types": "^1.4.2",
+    "viem": "2.58.15"
   },
   "exports": {
     ".": "./src/index.ts",
