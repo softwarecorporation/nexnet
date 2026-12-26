@@ -47,7 +47,7 @@ function jsonPost(path: string, body: unknown) {
 // ── Identity proof helpers ───────────────────────────────────────────
 
 interface TestIdentity {
-  signer: IdentitySigner;
+  signer: Extract<IdentitySigner, { rootPublicKey: Uint8Array }>;
   idBytes: Uint8Array;
   id: string;
 }

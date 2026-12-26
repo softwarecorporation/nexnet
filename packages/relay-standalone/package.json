@@ -11,6 +11,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@nexnet/chain": "workspace:*",
     "@nexnet/protocol": "workspace:*",
     "@nexnet/types": "workspace:*",
     "elysia": "^1.4.29"

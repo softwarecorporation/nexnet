@@ -11,7 +11,8 @@
 
 import { Elysia, t } from "elysia";
 import type { ElysiaWS } from "elysia/ws";
-import { toHex, verifyIdentityAuthJson } from "@nexnet/protocol";
+import { toHex, verifyIdentityAuthJson, type IdentityAuthVerifier } from "@nexnet/protocol";
+import { chainFromEnv } from "@nexnet/chain";
 
 /** Unauthenticated sockets are closed after this long. */
 const AUTH_TIMEOUT_MS = 10_000;
@@ -51,6 +52,7 @@ interface PendingAuth {
   audience: string;
   nonce: string;
   timer: ReturnType<typeof setTimeout>;
+  authenticating: boolean;
 }
 
 /** Connected clients by identity hex */
@@ -101,6 +103,19 @@ function handleMessage(state: RelayState, sender: ClientInfo, raw: string): void
       handleDm(state, sender, msg);
       break;
 
+    case "group_frame": {
+      if (
+        typeof msg.to !== "string" ||
+        !IDENTITY_HEX.test(msg.to) ||
+        typeof msg.frame !== "string" ||
+        msg.frame.length > 262_144
+      )
+        break;
+      const target = state.clients.get(msg.to);
+      if (target) send(target.ws, { type: "group_frame", from: sender.identityId, frame: msg.frame });
+      break;
+    }
+
     case "delivery_receipt":
       handleDeliveryReceipt(state, sender, msg);
       break;
@@ -119,7 +134,15 @@ function handleMessage(state: RelayState, sender: ClientInfo, raw: string): void
  * identity is only registered (and so only routable) once its root key, or a
  * device certificate issued by it, has signed this socket's nonce.
  */
-function handleAuth(state: RelayState, ws: RelaySocket, pending: PendingAuth, raw: string): void {
+async function handleAuth(
+  state: RelayState,
+  ws: RelaySocket,
+  pending: PendingAuth,
+  raw: string,
+  verifyAuth: IdentityAuthVerifier,
+): Promise<void> {
+  if (pending.authenticating) return;
+  pending.authenticating = true;
   let msg: RelayMessage;
   try {
     msg = JSON.parse(raw) as RelayMessage;
@@ -127,19 +150,25 @@ function handleAuth(state: RelayState, ws: RelaySocket, pending: PendingAuth, ra
     msg = { type: "invalid" };
   }
   if (typeof msg !== "object" || msg === null) msg = { type: "invalid" };
-  const verified =
-    msg.type === "auth" && typeof msg.auth === "object" && msg.auth !== null
-      ? verifyIdentityAuthJson(
-          {
-            audience: pending.audience,
-            nonce: pending.nonce,
-            deviceId: pending.deviceId,
-            auth: msg.auth,
-          },
-          "relay.connect",
-          pending.identityId,
-        )
-      : null;
+  let verified = null;
+  try {
+    verified =
+      msg.type === "auth" && typeof msg.auth === "object" && msg.auth !== null
+        ? await verifyAuth(
+            {
+              audience: pending.audience,
+              nonce: pending.nonce,
+              deviceId: pending.deviceId,
+              auth: msg.auth,
+            },
+            "relay.connect",
+            pending.identityId,
+          )
+        : null;
+  } catch {
+    /* A chain lookup failure must deny authentication. */
+  }
+  if (state.pending.get(ws.raw) !== pending || ws.raw.readyState !== 1) return;
   if (!verified || (verified.deviceId && toHex(verified.deviceId) !== pending.deviceId)) {
     send(ws, { type: "error", message: "authentication failed" });
     ws.close(4401, "authentication failed");
@@ -301,7 +330,7 @@ function log(msg: string): void {
 
 // ── Server ───────────────────────────────────────────────────────────
 
-export function createRelay() {
+export function createRelay(options: { verifyAuth?: IdentityAuthVerifier } = {}) {
   /** Connected clients by identity hex */
   const state: RelayState = {
     clients: new Map(),
@@ -353,6 +382,7 @@ export function createRelay() {
             audience,
             nonce: toHex(crypto.getRandomValues(new Uint8Array(32))),
             timer: setTimeout(() => ws.close(4401, "authentication timeout"), AUTH_TIMEOUT_MS),
+            authenticating: false,
           };
           state.pending.set(ws.raw, pending);
           send(ws, { type: "auth_challenge", nonce: pending.nonce });
@@ -361,7 +391,7 @@ export function createRelay() {
           const raw = typeof message === "string" ? message : JSON.stringify(message);
           const pending = state.pending.get(ws.raw);
           if (pending) {
-            handleAuth(state, ws, pending, raw);
+            void handleAuth(state, ws, pending, raw, options.verifyAuth ?? verifyIdentityAuthJson);
             return;
           }
           const client = state.clients.get(ws.data.query.identity);
@@ -385,7 +415,11 @@ export function createRelay() {
 
 if (import.meta.main) {
   const port = Number.parseInt(process.env.PORT ?? "8787", 10);
-  createRelay().listen(port);
+  const chain = chainFromEnv({
+    NEXNET_CHAIN_ENDPOINT: process.env.NEXNET_CHAIN_ENDPOINT,
+    NEXNET_CHAIN_GENESIS: process.env.NEXNET_CHAIN_GENESIS,
+  });
+  createRelay({ verifyAuth: chain?.verifyIdentityAuthJson.bind(chain) }).listen(port);
   log(`Nexnet relay listening on ws://localhost:${port}/ws`);
   log(`Health: http://localhost:${port}/health`);
   log(`Status: http://localhost:${port}/`);

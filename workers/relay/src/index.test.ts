@@ -198,6 +198,18 @@ describe("RelaySession", () => {
     expect(wsA._sent).toHaveLength(0);
   });
 
+  test("private group frames are bounded and forwarded only to their target", async () => {
+    const wsA = await connect(relay, alice);
+    const wsB = await connect(relay, bob);
+    const wsC = await connect(relay, charlie);
+    for (const ws of [wsA, wsB, wsC]) ws._sent.length = 0;
+    await send(relay, wsA, { type: "group_frame", to: bob.hex, from: charlie.hex, frame: "signed-ciphertext" });
+    expect(wsB._sent).toEqual([{ type: "group_frame", from: alice.hex, frame: "signed-ciphertext" }]);
+    expect(wsC._sent).toEqual([]);
+    await send(relay, wsA, { type: "group_frame", to: bob.hex, frame: "x".repeat(262_145) });
+    expect(wsB._sent).toHaveLength(1);
+  });
+
   test("room_event broadcasts to subscribed peers only", async () => {
     const wsA = await connect(relay, alice);
     const wsB = await connect(relay, bob);

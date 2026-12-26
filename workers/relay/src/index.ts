@@ -11,7 +11,8 @@
 
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { toHex, verifyIdentityAuthJson } from "@nexnet/protocol";
+import { toHex, verifyIdentityAuthJson, type IdentityAuthVerifier } from "@nexnet/protocol";
+import { chainFromEnv, type ChainEnvironment } from "@nexnet/chain";
 
 /** Unauthenticated sockets are closed after this long. */
 const AUTH_TIMEOUT_MS = 10_000;
@@ -68,6 +69,12 @@ interface DeliveryReceiptMessage {
   receipt: Record<string, unknown>;
 }
 
+interface GroupFrameMessage {
+  type: "group_frame";
+  to: string;
+  frame: string;
+}
+
 interface AuthMessage {
   type: "auth";
   auth: unknown;
@@ -86,11 +93,12 @@ type RelayMessage =
   | RoomEventMessage
   | RoomUnsubscribeMessage
   | DmMessage
+  | GroupFrameMessage
   | DeliveryReceiptMessage;
 
 // ── Types ────────────────────────────────────────────────────────────
 
-interface Env {
+interface Env extends ChainEnvironment {
   RELAY: DurableObjectNamespace;
 }
 
@@ -110,6 +118,7 @@ interface PendingAuth {
   audience: string;
   nonce: string;
   timer: ReturnType<typeof setTimeout>;
+  authenticating: boolean;
 }
 
 export class RelaySession {
@@ -122,9 +131,12 @@ export class RelaySession {
   private pending = new Map<WebSocket, PendingAuth>();
   // authenticated socket -> identity
   private socketIdentity = new Map<WebSocket, string>();
+  private readonly verifyAuth: IdentityAuthVerifier;
 
-  constructor(state: DurableObjectState, _env: Env) {
+  constructor(state: DurableObjectState, env: Env) {
     this.state = state;
+    const chain = chainFromEnv(env);
+    this.verifyAuth = chain ? chain.verifyIdentityAuthJson.bind(chain) : verifyIdentityAuthJson;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -172,6 +184,7 @@ export class RelaySession {
       audience: url.host,
       nonce,
       timer: setTimeout(() => this.rejectAuth(server, "authentication timeout"), AUTH_TIMEOUT_MS),
+      authenticating: false,
     });
     this.sendWs(server, { type: "auth_challenge", nonce });
 
@@ -191,7 +204,7 @@ export class RelaySession {
 
     const pending = this.pending.get(ws);
     if (pending) {
-      this.handleAuth(ws, pending, msg);
+      await this.handleAuth(ws, pending, msg);
       return;
     }
 
@@ -215,6 +228,18 @@ export class RelaySession {
       case "dm":
         this.forwardDm(senderIdentity, msg);
         break;
+      case "group_frame": {
+        if (
+          typeof msg.to !== "string" ||
+          !ID_HEX.test(msg.to) ||
+          typeof msg.frame !== "string" ||
+          msg.frame.length > 262_144
+        )
+          break;
+        const target = this.connections.get(msg.to);
+        if (target) this.sendWs(target.ws, { type: "group_frame", from: senderIdentity, frame: msg.frame });
+        break;
+      }
       case "delivery_receipt":
         this.forwardReceipt(senderIdentity, msg);
         break;
@@ -240,20 +265,28 @@ export class RelaySession {
 
   // ── Authentication ────────────────────────────────────────────────
 
-  private handleAuth(ws: WebSocket, pending: PendingAuth, msg: RelayMessage | AuthMessage): void {
-    const verified =
-      msg.type === "auth" && typeof (msg as AuthMessage).auth === "object" && (msg as AuthMessage).auth !== null
-        ? verifyIdentityAuthJson(
-            {
-              audience: pending.audience,
-              nonce: pending.nonce,
-              deviceId: pending.device,
-              auth: (msg as AuthMessage).auth,
-            },
-            "relay.connect",
-            pending.identity,
-          )
-        : null;
+  private async handleAuth(ws: WebSocket, pending: PendingAuth, msg: RelayMessage | AuthMessage): Promise<void> {
+    if (pending.authenticating) return;
+    pending.authenticating = true;
+    let verified = null;
+    try {
+      verified =
+        msg.type === "auth" && typeof (msg as AuthMessage).auth === "object" && (msg as AuthMessage).auth !== null
+          ? await this.verifyAuth(
+              {
+                audience: pending.audience,
+                nonce: pending.nonce,
+                deviceId: pending.device,
+                auth: (msg as AuthMessage).auth,
+              },
+              "relay.connect",
+              pending.identity,
+            )
+          : null;
+    } catch {
+      /* A chain lookup failure must deny authentication. */
+    }
+    if (this.pending.get(ws) !== pending) return;
     if (!verified || (verified.deviceId && toHex(verified.deviceId) !== pending.device)) {
       this.rejectAuth(ws, "authentication failed");
       return;

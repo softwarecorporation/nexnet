@@ -17,7 +17,8 @@
  * proof, 409 stale/replayed.
  */
 
-import { isFreshIssuedAt, verifyIdentityAuthJson } from "@nexnet/protocol";
+import { isFreshIssuedAt, verifyIdentityAuthJson, type IdentityAuthVerifier } from "@nexnet/protocol";
+import { chainFromEnv, type ChainEnvironment } from "@nexnet/chain";
 import { DEFAULT_REPUTATION_WEIGHTS, REPUTATION_AGE_CAP_MS } from "@nexnet/types";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
@@ -26,7 +27,7 @@ import { cors } from "hono/cors";
 
 interface StoredProfile {
   identityId: string;
-  username: string;
+  username?: string;
   bio?: string;
   interests: string[];
   languages: string[];
@@ -45,6 +46,7 @@ const OP_PROFILE_UPSERT = "discovery.profile.upsert";
 const OP_PROFILE_DELETE = "discovery.profile.delete";
 const OP_BLOCK = "discovery.block";
 const OP_RANDOM_MATCH = "discovery.random-match";
+const OP_GROUP_PUBLISH = "discovery.group.publish";
 const IDENTITY_HEX = /^[0-9a-f]{64}$/;
 
 type AuthorizedBody = Record<string, unknown> & { identityId: string; issuedAt: number };
@@ -60,21 +62,38 @@ function isStringList(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= 16 && value.every(isShortString);
 }
 
-function validProfileFields(body: Record<string, unknown>): body is Record<string, unknown> & {
-  username: string;
+function parseProfileFields(
+  body: Record<string, unknown>,
+  requireUsername = true,
+): {
+  username?: string;
   bio?: string;
   interests?: string[];
   languages?: string[];
-} {
-  return (
-    isShortString(body.username) &&
-    (body.bio === undefined || typeof body.bio === "string") &&
-    (body.interests === undefined || isStringList(body.interests)) &&
-    (body.languages === undefined || isStringList(body.languages))
-  );
+} | null {
+  if ((requireUsername || body.username !== undefined) && !isShortString(body.username)) return null;
+  if (body.bio !== undefined && typeof body.bio !== "string") return null;
+  if (body.interests !== undefined && !isStringList(body.interests)) return null;
+  if (body.languages !== undefined && !isStringList(body.languages)) return null;
+  return {
+    username: typeof body.username === "string" ? body.username : undefined,
+    bio: body.bio,
+    interests: body.interests,
+    languages: body.languages,
+  };
 }
 
-interface Env {
+function shortBio(bio: string | undefined): string | undefined {
+  if (bio === undefined) return undefined;
+  const parts: string[] = [];
+  for (const part of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(bio)) {
+    if (parts.length === 160) break;
+    parts.push(part.segment);
+  }
+  return parts.join("");
+}
+
+interface Env extends ChainEnvironment {
   DISCOVERY: DurableObjectNamespace;
   RELAY_SERVICE?: Fetcher;
 }
@@ -89,12 +108,16 @@ export class DiscoveryIndex {
   private matchRequests = new Map<string, number[]>();
   private lastIssuedAt = new Map<string, number>();
   private loaded = false;
+  private readonly chain: ReturnType<typeof chainFromEnv>;
+  private readonly verifyAuth: IdentityAuthVerifier;
 
   constructor(
     state: DurableObjectState,
     private env: Env,
   ) {
     this.state = state;
+    this.chain = chainFromEnv(env);
+    this.verifyAuth = this.chain ? this.chain.verifyIdentityAuthJson.bind(this.chain) : verifyIdentityAuthJson;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -118,6 +141,8 @@ export class DiscoveryIndex {
         return this.handleBlock(request);
       case "/do/groups/list":
         return this.handleGroupsList();
+      case "/do/groups/publish":
+        return this.handleGroupPublish(request);
       default:
         return jsonResponse({ error: "not found" }, 404);
     }
@@ -133,11 +158,12 @@ export class DiscoveryIndex {
       if (key.startsWith("profile:")) {
         if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
         const p = value as Record<string, unknown>;
+        const fields = parseProfileFields(p, !this.chain);
         if (
           typeof p.identityId !== "string" ||
           !IDENTITY_HEX.test(p.identityId) ||
           key !== `profile:${p.identityId}` ||
-          !validProfileFields(p)
+          !fields
         )
           continue;
         // Legacy createdAt/online/reputationScore were client assertions, not evidence.
@@ -150,10 +176,10 @@ export class DiscoveryIndex {
             : Date.now();
         const profile: StoredProfile = {
           identityId: p.identityId,
-          username: p.username,
-          bio: p.bio?.slice(0, 160),
-          interests: p.interests ?? [],
-          languages: p.languages ?? [],
+          username: fields.username,
+          bio: shortBio(fields.bio),
+          interests: fields.interests ?? [],
+          languages: fields.languages ?? [],
           firstSeenAt,
         };
         // Persist the migration so legacy profiles do not reset their age on reload.
@@ -201,7 +227,7 @@ export class DiscoveryIndex {
       return jsonResponse({ error: "identity proof required" }, 401);
     }
     const now = Date.now();
-    if (!verifyIdentityAuthJson(fields, operation, fields.identityId, now)) {
+    if (!(await this.verifyAuth(fields, operation, fields.identityId, now))) {
       return jsonResponse({ error: "invalid identity proof" }, 401);
     }
     const identityId = fields.identityId;
@@ -224,16 +250,17 @@ export class DiscoveryIndex {
     if (authorized instanceof Response) return authorized;
     const body = authorized;
     const allowed = new Set(["identityId", "issuedAt", "auth", "username", "bio", "interests", "languages"]);
-    if (Object.keys(body).some((key) => !allowed.has(key)) || !validProfileFields(body)) {
+    const fields = parseProfileFields(body, !this.chain);
+    if (Object.keys(body).some((key) => !allowed.has(key)) || !fields) {
       return jsonResponse({ error: "invalid profile fields" }, 400);
     }
 
     const profile: StoredProfile = {
       identityId: body.identityId,
-      username: body.username,
-      bio: body.bio?.slice(0, 160), // AD-24: max 160 graphemes
-      interests: body.interests ?? [],
-      languages: body.languages ?? [],
+      username: fields.username,
+      bio: shortBio(fields.bio),
+      interests: fields.interests ?? [],
+      languages: fields.languages ?? [],
       // Server-observed verified publication is an age lower bound, not chain root age.
       // Deleting and recreating a profile may reset its age.
       firstSeenAt: this.profiles.get(body.identityId)?.firstSeenAt ?? Date.now(),
@@ -259,9 +286,10 @@ export class DiscoveryIndex {
   }
 
   private async publicProfile(profile: StoredProfile) {
+    await this.chain?.sync();
     return {
       identityId: profile.identityId,
-      username: profile.username,
+      username: this.chain ? (this.chain.identity(profile.identityId)?.username ?? null) : (profile.username ?? null),
       bio: profile.bio,
       interests: profile.interests,
       languages: profile.languages,
@@ -461,7 +489,7 @@ export class DiscoveryIndex {
     return jsonResponse({
       match: {
         identityId: chosen.profile.identityId,
-        username: chosen.profile.username,
+        username: (await this.publicProfile(chosen.profile)).username,
         bio: chosen.profile.bio,
         interests: chosen.profile.interests,
         languages: chosen.profile.languages,
@@ -473,8 +501,46 @@ export class DiscoveryIndex {
 
   // ── Groups ─────────────────────────────────────────────────────────
 
-  private handleGroupsList(): Response {
-    const discoverable = [...this.groups.values()].filter((g) => g.discoverable);
+  private async handleGroupPublish(request: Request): Promise<Response> {
+    if (!this.chain) return jsonResponse({ error: "group publication requires a pinned chain" }, 503);
+    const body = await this.authorize(request, OP_GROUP_PUBLISH);
+    if (body instanceof Response) return body;
+    const allowed = new Set(["identityId", "issuedAt", "auth", "groupId", "name", "discoverable"]);
+    if (
+      Object.keys(body).some((key) => !allowed.has(key)) ||
+      typeof body.groupId !== "string" ||
+      !IDENTITY_HEX.test(body.groupId) ||
+      typeof body.name !== "string" ||
+      body.name.trim().length === 0 ||
+      body.name.length > 120 ||
+      typeof body.discoverable !== "boolean"
+    )
+      return jsonResponse({ error: "invalid group listing fields" }, 400);
+    await this.chain.sync();
+    if (this.chain.groupCreator(body.groupId) !== body.identityId)
+      return jsonResponse({ error: "only the chain-recorded creator may publish this group" }, 403);
+    if (body.discoverable) {
+      const group: StoredGroup = {
+        groupId: body.groupId,
+        creator: body.identityId,
+        name: body.name.trim(),
+        discoverable: true,
+        createdAt: this.groups.get(body.groupId)?.createdAt ?? Date.now(),
+      };
+      await this.state.storage.put(`group:${group.groupId}`, group);
+      this.groups.set(group.groupId, group);
+    } else {
+      await this.state.storage.delete(`group:${body.groupId}`);
+      this.groups.delete(body.groupId);
+    }
+    return jsonResponse({ ok: true });
+  }
+
+  private async handleGroupsList(): Promise<Response> {
+    await this.chain?.sync();
+    const discoverable = [...this.groups.values()].filter(
+      (g) => g.discoverable && (!this.chain || this.chain.groupCreator(g.groupId) === g.creator),
+    );
     return jsonResponse({ count: discoverable.length, groups: discoverable });
   }
 }
@@ -500,6 +566,13 @@ app.post("/discovery/search/language", (c) => handleSearchLanguage(c.req.raw, c.
 app.post("/discovery/random-match", (c) => handleRandomMatch(c.req.raw, c.env));
 app.post("/discovery/block", (c) => handleBlock(c.req.raw, c.env));
 app.get("/discovery/groups", (c) => handleGroupsList(c.req.raw, c.env));
+app.post("/discovery/groups", async (c) =>
+  getDiscoveryStub(c.env).fetch("https://discovery/do/groups/publish", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: await c.req.text(),
+  }),
+);
 app.notFound((c) => c.json({ error: "not found" }, 404));
 app.onError((err, c) => c.json({ error: err instanceof Error ? err.message : "internal error" }, 500));
 

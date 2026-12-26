@@ -99,6 +99,7 @@
       "name": "@nexnet/relay-standalone",
       "version": "0.0.1",
       "dependencies": {
+        "@nexnet/chain": "workspace:*",
         "@nexnet/protocol": "workspace:*",
         "@nexnet/types": "workspace:*",
         "elysia": "^1.4.29",
@@ -160,6 +161,7 @@
       "name": "@nexnet/worker-discovery",
       "version": "0.0.1",
       "dependencies": {
+        "@nexnet/chain": "workspace:*",
         "@nexnet/protocol": "workspace:*",
         "@nexnet/types": "workspace:*",
         "hono": "^4.12.30",
@@ -174,6 +176,7 @@
       "name": "@nexnet/worker-presence",
       "version": "0.0.1",
       "dependencies": {
+        "@nexnet/chain": "workspace:*",
         "@nexnet/protocol": "workspace:*",
         "@nexnet/types": "workspace:*",
         "@noble/curves": "^1.8.0",
@@ -189,6 +192,7 @@
       "name": "@nexnet/worker-relay",
       "version": "0.0.1",
       "dependencies": {
+        "@nexnet/chain": "workspace:*",
         "@nexnet/protocol": "workspace:*",
         "@nexnet/types": "workspace:*",
         "hono": "^4.12.30",

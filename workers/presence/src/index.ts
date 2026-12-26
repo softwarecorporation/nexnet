@@ -19,7 +19,8 @@
  * 409 stale or replayed issuedAt.
  */
 
-import { isFreshIssuedAt, toHex, verifyIdentityAuthJson } from "@nexnet/protocol";
+import { isFreshIssuedAt, toHex, verifyIdentityAuthJson, type IdentityAuthVerifier } from "@nexnet/protocol";
+import { chainFromEnv, type ChainEnvironment } from "@nexnet/chain";
 import { PRESENCE_LEASE_TTL_MS } from "@nexnet/types";
 import { ed25519 } from "@noble/curves/ed25519";
 import { Hono } from "hono";
@@ -37,7 +38,7 @@ interface PresenceLeaseData {
   nonce?: string;
 }
 
-interface Env {
+interface Env extends ChainEnvironment {
   PRESENCE: DurableObjectNamespace;
 }
 
@@ -108,10 +109,13 @@ export class PresenceTracker {
   private subscriptions = new Set<WebSocket>();
   private cleanupInterval: ReturnType<typeof setInterval> | null = null;
   private loaded = false;
+  private readonly verifyAuth: IdentityAuthVerifier;
 
   constructor(state: DurableObjectState, env: Env) {
     this.state = state;
     this.env = env;
+    const chain = chainFromEnv(env);
+    this.verifyAuth = chain ? chain.verifyIdentityAuthJson.bind(chain) : verifyIdentityAuthJson;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -190,7 +194,7 @@ export class PresenceTracker {
       return malformed();
     }
     const now = Date.now();
-    const verified = verifyIdentityAuthJson(body, "presence.publish", body.identityId, now);
+    const verified = await this.verifyAuth(body, "presence.publish", body.identityId, now);
     if (!verified) return unauthorized();
     if (verified.deviceId && toHex(verified.deviceId) !== body.deviceId) return unauthorized();
 
@@ -304,7 +308,7 @@ export class PresenceTracker {
       return malformed();
     }
     const now = Date.now();
-    if (!verifyIdentityAuthJson(body, "prekeys.publish", body.identityId, now)) return unauthorized();
+    if (!(await this.verifyAuth(body, "prekeys.publish", body.identityId, now))) return unauthorized();
 
     // Verify signed prekey over SPK bytes
     try {
@@ -351,7 +355,7 @@ export class PresenceTracker {
     const body = await readBody(request, REMOVE_KEYS);
     if (!body || body.identityId !== url.searchParams.get("identityId")) return malformed();
     const now = Date.now();
-    if (!verifyIdentityAuthJson(body, operation, body.identityId, now)) return unauthorized();
+    if (!(await this.verifyAuth(body, operation, body.identityId, now))) return unauthorized();
     const identityId = body.identityId as string;
     if (!(await this.claimIssuedAt(`${seqKey}:${identityId}`, body.issuedAt as number, now))) return stale();
     return identityId;
