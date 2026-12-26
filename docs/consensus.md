@@ -6,8 +6,135 @@
 Working name: **NexnetHotstuff**. Safety core stays recognisably standard
 HotStuff; customisation is staking, epochs, mempool, and Nexnet state only.
 
-Single-validator / local executor mode uses the **same** block and execution
-interfaces.
+Both modes execute the same inauguration transaction rules. Their block wire
+formats differ: version 1 has one validator and transaction per block; version
+2 has a fixed weighted committee and batches of up to 16 transactions.
+
+## Current implementation
+
+`packages/chain/src/consensus.ts` implements a fixed-epoch state machine.
+The SQLite adapter and inauguration executor are in `consensus-node.ts`.
+`committee-node.ts` connects a bounded public transaction queue to the HTTP
+transport in `consensus-network.ts`. Votes, proposals, and timeouts become
+durable before the engine releases them. Restart replays proposal execution.
+
+The browser client verifies a three-chain finality proof before accepting
+public history. The room library uses this same path for wallet authorization
+and posting. Compiler-backed integration tests exercise real HTTP peers,
+leader replacement, a minority partition, catch-up, and restart.
+
+This is experimental fixed-committee software. Polling follows the current
+leader, which collects votes. After timeout, the next leader collects timeout
+messages. History catch-up and unaggregated certificates mean that linear
+byte complexity per view remains unimplemented. Username lookups verify Merkle
+membership or absence against the finalized root without downloading history.
+Epoch transitions, stake selection, emissions, slashing, and production operations remain unimplemented. The
+sections below describe the target design unless the implementation above
+states otherwise. Configuration is in the [chain README](../packages/chain/README.md).
+
+### Local epoch-transition fixture
+
+`bun test packages/chain/src/epoch-fixture.test.ts` runs without network access.
+Compiler-backed import cases require `NEXNET_IN_BINARY` or an installed `in`
+executable. Bun reports those cases as skipped when neither is available.
+The remaining cases run without the compiler. The fixture uses fixed synthetic keys, a fixed clock,
+and three-block epochs to exercise two committee handoffs
+through the actual HotStuff engine. Synthetic state commitments replace the
+application executor in this fixture only.
+
+The old committee finalizes a boundary commitment before the fixture derives
+the next committee. That commitment binds the old committee ID, next epoch,
+boundary height, and ordered validator powers. The next opening state commits
+the new validator-set hash and the finalized boundary root. Tests cover added
+and removed validators, changed voting powers, restart, and reversed message
+delivery. The derived committees and application roots match across runs.
+Valid quorum certificates can contain different signer subsets, so their
+bytes and the proposal IDs that include them need not match.
+
+The fixture-only SQLite adapter writes the verified handoff record and active
+committee in one transaction with WAL and full synchronization. Every read
+replays the records from the pinned genesis through the same transition and
+finality checks. Disposable-store tests cover a separate-process commit and
+restart, a writer killed after both writes but before COMMIT, successful retry,
+and deterministic replay with reversed delivery. An interrupted write leaves
+the prior active committee and history unchanged. Corrupted active metadata
+and invalid persisted finality proofs prevent recovery and further handoffs.
+These tests verify process-crash recovery, not physical power-loss behavior.
+
+The opt-in application fixture carries versioned, nonfinancial note records
+across both handoffs. The synthetic genesis root pins their exact initial
+content. In-epoch body-append updates bind a global sequence number, epoch,
+committee ID, and record ID. Reads replay this versioned journal from the pinned
+initial state and compare each epoch-opening snapshot with the preceding
+epoch's replay result. Record order, Unicode, empty values, labels, and archived
+flags survive updates and migration. `commitApplication` uses the unchanged
+handoff commit and writes the application snapshot inside that same transaction.
+A killed writer therefore rolls back both parts. Journal writes also use full
+SQLite transactions. Every application read checks versions, schema, committee
+history, update order, and snapshot contents.
+Repeated migration requests revalidate the original finality and checkpoint,
+then leave completed migrations unchanged, including replay after a later epoch.
+Exact update retries also leave state unchanged. Reused sequence numbers with
+different payloads, sequence gaps, and new updates for old or future epochs fail.
+Serial regressions cover updates before and after both handoffs, committed
+restart, interrupted update and migration writes, and exact replay retention.
+The existing handoff-only API still rejects replay. Unsupported schemas and
+versions fail without advancing the epoch. The update journal is local fixture
+state; validators do not execute or finalize these updates.
+
+`convertApplication({version: 1, from: 1, to: 2})` converts all stored application
+snapshots in one SQLite transaction without changing the original table layout. Storage v2 uses
+ordered entries with nested content, tags, and an explicit active or archived
+status. Reads normalize both versions to the original v1 semantic state before
+the existing pinned-state and journal checks. The initial snapshot identifies
+the expected storage version for every snapshot. Conversion leaves the update
+journal, handoff records, and active committee unchanged. Later handoffs write
+snapshots in the selected format. Tests compare explicit stored v2 fields and
+exact semantic state after conversion at either handoff, committed restart,
+replay, a thrown pre-commit error, and a killed writer. Unknown request versions,
+unknown stored versions, and mixed snapshot formats fail without further writes,
+including on conversion retries. These checks cover disposable synthetic stores
+only. Production schema conversion remains unimplemented.
+
+`exportApplication` and `importApplication` add a local archive for this synthetic
+fixture. The archive contains the pinned genesis, verified handoff records,
+canonical v1 application snapshots, the update journal, and current note state.
+Both operations pass current note state through `fixtures/application-state.in`
+using the actual inauguration executable. The compiled function validates a
+length-prefixed integer frame, its version, field bounds, and expected genesis,
+fixture-code, and committee identities before it exports the frame. The Bun
+adapter supplies validated numeric literals, decodes the compiled output, and
+requires exact semantic equality. There is no TypeScript execution fallback.
+
+Import only extends the target's existing history. It retains the target's
+storage format and uses the unchanged finality, pinned-state, sequence, and
+snapshot-replay checks before committing all appended records in one transaction.
+Exact retries perform no writes. Tests cover export and import across both
+handoffs, v2 stores, committed process restart, conflicting and older archives,
+schema and identity mismatches, corrupted proofs and journals, compiler failure,
+and a writer killed before COMMIT. Failed imports retain the previous committed
+state and table contents.
+
+This is serialized synthetic note-state portability, not a compiler heap snapshot
+or production `ChainState` bootstrap. The host still validates history and owns
+SQLite persistence. Synthetic note updates remain unsigned and unfinalized;
+archive consistency does not establish their external authenticity. The fixture
+accepts at most 16 handoffs, 256 updates, 64 notes per snapshot, and 65,536 integer
+slots in the compiled current-state frame. Tests verify process-crash rollback,
+not physical power-loss recovery. Production inauguration state import remains
+unimplemented.
+
+The fixture rejects early activation, insufficient finality, altered
+commitments, foreign committees, skipped epochs, replay, duplicate validators,
+and malformed powers. It does not change the production protocol. Each epoch
+still opens a separate fixed-committee instance, with a new committee chain
+ID and local heights starting at one. Stable network identity, production
+handoff coordinated with validator signing state, production application-state migration,
+and network coordination remain missing.
+The old committee also needs two pipeline blocks to finalize the boundary;
+the fixture does not define production rules for transactions in those blocks.
+No stake selection, token economics, or production validator choices are part
+of this fixture.
 
 ## Model
 
