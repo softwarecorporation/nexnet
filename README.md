@@ -20,7 +20,7 @@ and social discovery — without a central message store.
 - Public ownerless chatrooms
 - Private end-to-end encrypted DMs and group chats
 - Sender-held offline messages (no relay mailbox for private content)
-- Multi-device accounts with peer-to-peer history transfer
+- Multiple devices per account, each with its own private history
 - Interest / language / random discovery, with private routing for strangers
 - Free standard use — no payment required for messaging or usernames
 
@@ -173,9 +173,10 @@ TypeScript declarations, and an embeddable widget. The Rust terminal and its
 browser bridge support external-wallet chain sessions. The native agent and
 OpenTUI reference client sign in with an SSH credential previously approved by
 the root wallet. Neither creates a root wallet in chain mode. OpenTUI reads
-public rooms from the chain and restores its encrypted private inbox and
-sender-held delivery queue after a restart. Its local unlock key stays in the
-host OS keychain.
+public rooms from the chain. After a restart, it reopens the same local inbox
+and delivery queue with the unlock key from the host OS keychain. Signing in
+on a replacement device does not restore private messages.
+[Device-to-device history transfer](docs/multi-device.md) is still a design.
 
 The native reference client can route chain requests, encrypted messaging,
 and discovery through an externally operated local Tor HTTP tunnel. Private

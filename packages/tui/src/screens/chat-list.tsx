@@ -20,8 +20,7 @@ export function ChatListScreen() {
   useKeyboard((key) => {
     if (["o", "n", "p", "r"].includes(key.name)) key.preventDefault();
     if (key.name === "o") {
-      disconnectDev();
-      navigate("login");
+      void disconnectDev();
       return;
     }
     if (key.name === "n") {

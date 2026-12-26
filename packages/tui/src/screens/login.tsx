@@ -2,7 +2,7 @@ import { createSignal, onCleanup } from "solid-js";
 import { useKeyboard } from "@opentui/solid";
 import { createTextAttributes } from "@opentui/core";
 import { generateIdentity, connectDev, disconnectDev } from "../dev-client";
-import { navigate, identity } from "../state";
+import { navigate, identity, connProblem } from "../state";
 import { theme } from "../theme";
 
 export function LoginScreen() {
@@ -119,7 +119,7 @@ export function LoginScreen() {
           </text>
         )}
         {mode() === "connecting" && <text fg={theme.warning}>Authorizing device and connecting…</text>}
-        {error() && <text fg={theme.warning}>{error()}</text>}
+        {(error() ?? connProblem()) && <text fg={theme.warning}>{error() ?? connProblem()}</text>}
       </box>
 
       <box

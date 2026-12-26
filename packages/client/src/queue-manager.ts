@@ -56,12 +56,13 @@ export class QueueManager {
           return;
         }
       }
+      if (this.client !== client) return;
       const receipt = verifyDeliveryReceipt(data.receipt, client.identityId, Date.now(), authority);
       if (!receipt) return;
       const item = this.queue
         .pendingForRecipient(receipt.recipientIdentityId)
         .find((pending) => Buffer.from(pending.messageId).equals(Buffer.from(receipt.messageId)));
-      if (this.client !== client || item?.encryptionFormat !== DM_X3DH_QUEUE_FORMAT) return;
+      if (item?.encryptionFormat !== DM_X3DH_QUEUE_FORMAT) return;
       try {
         this.queue.markDelivered(receipt.messageId, data.receipt, authority);
       } catch (error) {

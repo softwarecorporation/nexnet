@@ -100,6 +100,7 @@ function handleAuthorizedDirectMessage(
   bytes: Uint8Array,
   preimage: Uint8Array,
 ): void {
+  if (client.closed) return;
   try {
     const cert = envelope.senderCertificate;
     if (!cert || !client.crypto.verify(cert.deviceSigningPublicKey, preimage, envelope.signature)) return;
@@ -255,7 +256,9 @@ export async function sendDirectMessage(
   if (options.commitMetadata && !client.persistentState)
     throw new Error("Atomic metadata requires a persistent client");
   await client.ensureDeviceCertificate();
+  if (client.closed) throw new Error("Client is closed");
   const certificate = await senderCertificate(client);
+  if (client.closed) throw new Error("Client is closed");
   const conversationId = deriveConversationId(client.crypto, client.identityId, recipientId);
 
   const payload: MessagePayload = typeof message === "string" ? { contentType: "text", text: message } : message;
@@ -296,6 +299,7 @@ export async function sendDirectMessage(
     } catch (error) {
       if (!fetchBundle(recipientId)) throw error;
     }
+    if (client.closed) throw new Error("Client is closed");
   }
 
   let ciphertext: Uint8Array;
@@ -447,6 +451,7 @@ export function onDirectMessage(
           // Unknown sender: learn its root key from its signed prekey bundle.
           if (!client.identityChain && !rootPk && client.presenceUrl) {
             const fetchedRoot = await senderRootFromPresence(client, client.presenceUrl, envelope.senderIdentityId);
+            if (client.closed) return;
             if (fetchedRoot && verifyDeviceCert(cert, fetchedRoot)) {
               handleAuthorizedDirectMessage(client, callback, envelope, bytes, preimage);
               return;

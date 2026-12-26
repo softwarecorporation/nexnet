@@ -90,8 +90,9 @@ Duplicate packets must never create duplicate visible messages.
 Means: **at least one currently authenticated online recipient device has
 stored the message locally.**
 
-Per AD-7, senders fan out only to devices with live presence; offline own
-devices catch up via history sync, not sender fanout.
+AD-7 limits sender fanout to devices with live presence. A receipt does not
+mean the recipient's other devices have a copy. [History sync between those
+devices](multi-device.md) is not implemented.
 
 Does **not** mean opened, read, accepted for execution or completed. It is a
 certified device's signed storage assertion, not independent proof of its disk.

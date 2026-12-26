@@ -163,6 +163,15 @@ export class NexnetClient {
     return this._online;
   }
 
+  /** Offline clients can queue work. A closed client has permanently relinquished its store. */
+  get closed(): boolean {
+    return this._closed;
+  }
+
+  private assertOpen(): void {
+    if (this._closed) throw new Error("Client is closed");
+  }
+
   /** Hex-encoded identity ID for relay protocol */
   get identityHex(): string {
     return this._identityHex;
@@ -179,6 +188,7 @@ export class NexnetClient {
    * otherwise the root key itself.
    */
   identitySigner(): IdentitySigner {
+    this.assertOpen();
     if (this.identityChain) {
       if (!this.deviceCertificate || !this.deviceSigningSecretKey)
         throw new Error("Chain identity requires a certified device");
@@ -210,6 +220,7 @@ export class NexnetClient {
     signingSecretKey: Uint8Array,
     signingPublicKey: Uint8Array,
   ): void {
+    this.assertOpen();
     if (!sameId(certificate.accountId, this.identityId) || !sameId(certificate.deviceId, this.deviceId)) {
       throw new Error("certificate is for a different identity or device");
     }
@@ -241,8 +252,9 @@ export class NexnetClient {
 
   /** Renew if due and retry any failed prekey publication. Errors are emitted and rethrown. */
   async ensureDeviceCertificate(now = Date.now()): Promise<void> {
-    if (this._closed) throw new Error("Client is closed");
+    this.assertOpen();
     await this._deviceLifecycle?.ensure(now);
+    this.assertOpen();
   }
 
   /**
@@ -252,7 +264,7 @@ export class NexnetClient {
    * host, the nonce and its device id. Resolves once the relay confirms.
    */
   async connect(): Promise<void> {
-    if (this._closed) throw new Error("Client is closed");
+    this.assertOpen();
     if (this._online) return;
     this._intentionalClose = false;
 
@@ -283,17 +295,20 @@ export class NexnetClient {
     this._closed = true;
     this.emit("closed", null);
     await this.disconnect();
+    this._listeners.clear();
     this._eventLog?.close();
     this.persistentState?.store.close();
   }
 
   /** Durable transport inbox, not accepted/completed execution. Re-read after restart. */
   inbox(): StoredInboxMessage[] {
+    this.assertOpen();
     if (!this.persistentState) throw new Error("A persistent client is required for inbox recovery");
     return this.persistentState.inbox();
   }
   /** Sender-held encrypted envelopes, retained until a verified receipt arrives. */
   outboundQueue(): OutboundQueueLike {
+    this.assertOpen();
     if (this.persistentState) {
       if (!this._queueManager) {
         this._queueManager = new QueueManager(this.persistentState);
@@ -370,6 +385,7 @@ export class NexnetClient {
   }
 
   persistIncomingMessage(messageId: Uint8Array, envelope: Uint8Array): boolean {
+    this.assertOpen();
     if (this.persistentState) throw new Error("Persistent inbox writes must commit with ratchet and prekey state");
     const log = this._incomingEventLog();
     if (log.contains(messageId)) return false;
@@ -378,6 +394,7 @@ export class NexnetClient {
   }
 
   hasIncomingMessage(messageId: Uint8Array): boolean {
+    this.assertOpen();
     if (this.persistentState) return this.persistentState.hasIncoming(messageId);
     return this._incomingEventLog().contains(messageId);
   }
@@ -436,7 +453,7 @@ export class NexnetClient {
 
   private async _connect(): Promise<void> {
     const generation = ++this._connectionGeneration;
-    if (this._closed) throw new Error("Client is closed");
+    this.assertOpen();
     if (this._deviceLifecycle) {
       try {
         await this.ensureDeviceCertificate();

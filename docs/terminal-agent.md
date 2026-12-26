@@ -203,17 +203,29 @@ for other posts every five seconds. Private DMs and their receipts use the
 chain-authorized encrypted messaging client, not public transactions.
 The encrypted local database retains received messages, sent text, delivery
 receipts, and pending encrypted envelopes. Sent text commits in the same
-transaction as its delivery obligation. A restart restores both directions
-of the conversation and resumes pending deliveries. Device-certificate renewal
-does not invalidate previously queued messages. Explicit credential or device
-revocation still blocks those messages.
+transaction as its delivery obligation. After a restart, sign in with the same
+identity and pinned chain and unlock the original device directory. The client
+reloads retained messages and resumes pending deliveries. Renewing the device
+certificate preserves the queue. Revoking the device or its credential blocks
+those deliveries.
 
-Press `o` on the chat list to sign out and clear the displayed account state.
-Sign-out releases the database lock and clears the in-memory device signing key.
-It retains encrypted local history. Reauthentication uses the approved SSH key
-to renew authority for the same stored device, even after its certificate
-expires. A wrong unlock key or a revoked credential fails without creating a
-replacement identity or database.
+Press `o` on the chat list to sign out. The client clears the account from the
+screen, cancels requests, stops retries, clears the in-memory device signing
+key, and releases the database lock. It keeps committed history and queued
+messages on disk. A late response cannot update the next session.
+
+The client also signs out if the relay rejects authentication or the verified
+chain history shows the messaging device has lost access. The five-second room
+poll checks for this even when you send nothing. A failed poll alone does not
+prove revocation. A temporary relay disconnect allows the client to reconnect.
+Sign-out cannot recall a message that has already left the device.
+
+**A replacement device starts with no private history.** Signing in with the
+same identity does not copy the inbox or delivery queue to a new directory.
+[Device-to-device transfer](multi-device.md) is not implemented. The approved
+SSH key can renew access to the original device after its certificate expires,
+but it cannot replace a lost database or unlock key. A wrong key, mismatched
+identity, or incomplete outbox stops sign-in without replacing the store.
 
 Public history reloads from the chain. Username and credential management still
 require an external-wallet host. With neither chain setting present, the

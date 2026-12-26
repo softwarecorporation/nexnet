@@ -110,7 +110,13 @@ export class DeviceCertificateLifecycle {
         const bundle = fetchBundle(client.identityId);
         if (client.presenceUrl && bundle) {
           stage = "prekey_publish_failed";
-          await publishBundleRemote(client.presenceUrl, client.identityId, bundle, client.identitySigner());
+          await publishBundleRemote(
+            client.presenceUrl,
+            client.identityId,
+            bundle,
+            client.identitySigner(),
+            client.network.fetch,
+          );
         }
         // On failure this stays true, so a valid new certificate cannot hide a
         // failed publication until the next 11-hour renewal window.

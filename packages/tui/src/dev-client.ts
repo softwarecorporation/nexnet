@@ -23,6 +23,7 @@ import {
   createPersistentClient,
   reauthorizePersistentClient,
   directNetwork,
+  type ClientNetwork,
   type PersistentClientConfig,
 } from "@nexnet/client";
 import { createTorNetwork } from "@nexnet/client/tor";
@@ -48,6 +49,9 @@ import {
   setRooms,
   setConversations,
   setDiscoveredUsers,
+  setActivePeer,
+  setActiveRoom,
+  navigate,
   nextMsgId,
   type LocalIdentity,
   type ChatMessage,
@@ -65,7 +69,6 @@ let chainSession: RoomSession | null = null;
 let chainRefresh: ReturnType<typeof setInterval> | undefined;
 let connecting: AbortController | null = null;
 let closing: Promise<void> = Promise.resolve();
-const privateSends = new Set<Promise<unknown>>();
 const chainRooms = new Map<string, string>();
 const pendingPosts = new Map<string, { roomId: string; message: ChatMessage }>();
 
@@ -74,6 +77,21 @@ const awaitingReceipt = new Map<string, { peerHex: string; id: string }>();
 
 function errorText(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(/^prekey publish failed: /, "");
+}
+
+// A host credential prompt may outlive the session. Don't hold the SQLite lock for its reply.
+async function waitForAuthorization<T>(signal: AbortSignal, start: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  const cancelled = Promise.withResolvers<never>();
+  const onAbort = () => cancelled.reject(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const result = await Promise.race([start(), cancelled.promise]);
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 // ── Public API ──────────────────────────────────────────────────────
@@ -111,21 +129,30 @@ export async function connectDev(
   presenceUrl: string | undefined = process.env.NEXNET_PRESENCE_URL,
   deviceStorage?: Pick<PersistentClientConfig, "storagePath" | "unlockKey">,
 ): Promise<void> {
-  disconnectDev();
+  let id = identity();
+  const previousClose = disconnectDev();
   const attempt = new AbortController();
   connecting = attempt;
   setConnStatus("connecting");
-  await closing;
+  await previousClose;
   attempt.signal.throwIfAborted();
-  let id = identity();
+  const setupDone = Promise.withResolvers<void>();
   const deviceKey = generateSigningKeyPair();
   const deviceId = randomBytes(32);
   const now = Date.now();
   let prepared: NexnetClient | undefined;
   let chain: ReturnType<typeof chainFromEnv> = null;
   try {
-    const network =
+    const route =
       process.env.NEXNET_TOR_PROXY === undefined ? directNetwork : createTorNetwork(process.env.NEXNET_TOR_PROXY);
+    const network: ClientNetwork = {
+      ...route,
+      fetch(url, options) {
+        const signal = options?.signal ? AbortSignal.any([attempt.signal, options.signal]) : attempt.signal;
+        signal.throwIfAborted();
+        return route.fetch(url, { ...options, signal });
+      },
+    };
     chain = chainFromEnv(
       {
         NEXNET_CHAIN_ENDPOINT: process.env.NEXNET_CHAIN_ENDPOINT,
@@ -140,31 +167,35 @@ export async function connectDev(
       const storage = deviceStorage
         ? { ...deviceStorage, unlockKey: new Uint8Array(deviceStorage.unlockKey) }
         : await referenceDeviceStorage(chain.id, credential.identity);
-      const authorize = async (
-        previous: DeviceCertificate,
-        issuedAt: number,
-        signer: (message: Uint8Array) => Uint8Array,
-      ) => {
-        attempt.signal.throwIfAborted();
-        const certificate = await authority.certifyDeviceWithCredential({
-          ...credential,
-          device: {
-            deviceId: toHex(previous.deviceId),
-            publicKey: toHex(previous.deviceSigningPublicKey),
-            encryptionPublicKey: toHex(previous.deviceEncryptionPublicKey),
-            issuedAt,
-            expiresAt: issuedAt + DEVICE_CERT_LIFETIME_MS,
-            capabilities: previous.capabilities,
-          },
-          sign: async (message) => {
-            attempt.signal.throwIfAborted();
-            return toHex(signer(new TextEncoder().encode(message)));
-          },
-        });
-        attempt.signal.throwIfAborted();
-        return certificate;
-      };
+      const authorize = (previous: DeviceCertificate, issuedAt: number, signer: (message: Uint8Array) => Uint8Array) =>
+        waitForAuthorization(attempt.signal, () =>
+          authority.certifyDeviceWithCredential({
+            identity: credential.identity,
+            authorization: {
+              ...credential.authorization,
+              sign: (challenge) => {
+                attempt.signal.throwIfAborted();
+                return credential.authorization.sign(challenge);
+              },
+            },
+            device: {
+              deviceId: toHex(previous.deviceId),
+              publicKey: toHex(previous.deviceSigningPublicKey),
+              encryptionPublicKey: toHex(previous.deviceEncryptionPublicKey),
+              issuedAt,
+              expiresAt: issuedAt + DEVICE_CERT_LIFETIME_MS,
+              capabilities: previous.capabilities,
+            },
+            sign: async (message) => {
+              attempt.signal.throwIfAborted();
+              return toHex(signer(new TextEncoder().encode(message)));
+            },
+          }),
+        );
       try {
+        attempt.signal.throwIfAborted();
+        // The store can be locked before there is a connected client to close.
+        closing = setupDone.promise;
         const config: PersistentClientConfig = {
           ...storage,
           crypto: cryptoProvider,
@@ -214,11 +245,14 @@ export async function connectDev(
           }
         }
         prepared.persistentState!.configureLimits(DEFAULT_DEVICE_LIMITS);
+        const session = await waitForAuthorization(attempt.signal, () =>
+          RoomSession.connectWithCredential(authority, { ...credential, signal: attempt.signal }),
+        );
         attempt.signal.throwIfAborted();
-        chainSession = await RoomSession.connectWithCredential(chain, { ...credential, signal: attempt.signal });
-        attempt.signal.throwIfAborted();
+        if (!hasDeviceAccess(prepared)) throw new Error(accessEnded);
+        chainSession = session;
+        restorePrivateHistory(prepared);
         id = { kind: "chain", publicKeyHex: credential.identity, username: credential.identity.slice(0, 12) };
-        setIdentity(id);
       } finally {
         storage.unlockKey.fill(0);
       }
@@ -265,18 +299,20 @@ export async function connectDev(
     }
   } catch (error) {
     await prepared?.close();
+    prepared?.deviceSigningSecretKey?.fill(0);
     deviceKey.secretKey.fill(0);
-    if (connecting === attempt) disconnectDev();
-    setConnProblem(errorText(error));
+    if (connecting === attempt) void disconnectDev(errorText(error));
     throw error;
+  } finally {
+    setupDone.resolve();
   }
   if (!id || !prepared) throw new Error("Sign-in did not return an identity");
   if (prepared.deviceSigningSecretKey !== deviceKey.secretKey) deviceKey.secretKey.fill(0);
   client = prepared;
   const active = client;
+  setIdentity(id);
   setRoutingMode(active.network.mode);
   setConnProblem(null);
-  if (active.persistentState) restorePrivateHistory(active);
 
   // Status follows the real connection, not the last successful connect.
   active.on("connected", () => {
@@ -295,8 +331,8 @@ export async function connectDev(
   });
   active.on("auth_failed", (data) => {
     if (client !== active) return;
-    setConnStatus("disconnected");
-    setConnProblem((data as { message?: string }).message ?? "relay rejected authentication");
+    const message = typeof data === "object" && data && "message" in data ? data.message : null;
+    void disconnectDev(typeof message === "string" ? message : "Relay rejected authentication. Sign in again.");
   });
   active.on("error", (data) => {
     const event = data as { type?: string; message?: string };
@@ -351,11 +387,7 @@ export async function connectDev(
     await active.connect();
     attempt.signal.throwIfAborted();
   } catch (error) {
-    void active.disconnect();
-    if (client === active) {
-      disconnectDev();
-      setConnProblem(errorText(error));
-    }
+    if (client === active) await disconnectDev(errorText(error));
     throw error;
   }
 
@@ -386,7 +418,7 @@ export async function connectDev(
         .sync()
         .then(
           () => {
-            if (chainSession === session) refreshChainRooms(session);
+            if (checkSession(active)) refreshChainRooms(session);
           },
           (error: unknown) => {
             if (chainSession === session) setConnProblem(`Chain refresh failed (${errorText(error)})`);
@@ -399,9 +431,10 @@ export async function connectDev(
     return;
   }
   for (const name of defaultRooms) {
-    const roomId = deriveRoomId(client.crypto, name);
+    const roomId = deriveRoomId(active.crypto, name);
     const roomIdHex = hexEncode(roomId);
-    await joinRoom(client, name);
+    await joinRoom(active, name);
+    attempt.signal.throwIfAborted();
 
     setRooms((prev) => {
       if (prev.some((r) => r.id === roomIdHex)) return prev;
@@ -417,7 +450,8 @@ export async function connectDev(
       ];
     });
 
-    onRoomMessage(client, roomId, (event) => {
+    onRoomMessage(active, roomId, (event) => {
+      if (client !== active) return;
       const payload = codec.decode<{ text?: string }>(
         typeof event.payload === "object" && event.payload instanceof Uint8Array ? event.payload : new Uint8Array(),
       );
@@ -435,6 +469,26 @@ export async function connectDev(
       addRoomMessage(roomIdHex, msg);
     });
   }
+}
+
+const accessEnded = "Device access expired or was revoked. Sign in again.";
+
+/** Read the verified checkpoint, never infer revocation from a failed request. */
+function hasDeviceAccess(active: NexnetClient): boolean {
+  if (!active.identityChain) return true;
+  const recorded = active.identityChain.deviceCertificate(active.identityId, active.deviceId);
+  return (
+    !!recorded &&
+    !!active.deviceSigningPublicKey &&
+    toHex(recorded.deviceSigningPublicKey) === toHex(active.deviceSigningPublicKey)
+  );
+}
+
+function checkSession(active: NexnetClient): boolean {
+  if (client !== active) return false;
+  if (hasDeviceAccess(active)) return true;
+  void disconnectDev(accessEnded);
+  return false;
 }
 
 function refreshChainRooms(session: RoomSession): void {
@@ -507,7 +561,7 @@ export function sendDevMessage(recipientHex: string, text: string): Promise<Chat
   addMessage(recipientHex, msg);
 
   // Delivered only when the recipient's receipt arrives; failures stay visible.
-  const sending = sendDirectMessage(
+  return sendDirectMessage(
     active,
     hexDecode(recipientHex),
     text,
@@ -537,6 +591,7 @@ export function sendDevMessage(recipientHex: string, text: string): Promise<Chat
       return { ...msg, delivered, queued: !delivered };
     },
     (error: unknown) => {
+      if (!checkSession(active)) return { ...msg, error: "Account disconnected before sending" };
       const reason = error instanceof Error ? error.message : "send failed";
       // Without a presence service, peers in other processes are unreachable; say so.
       const failed = {
@@ -545,13 +600,10 @@ export function sendDevMessage(recipientHex: string, text: string): Promise<Chat
           ? reason
           : `NEXNET_PRESENCE_URL is not set, so this peer's prekeys cannot be fetched (${reason})`,
       };
-      if (client === active) updateMessage(recipientHex, msg.id, { error: failed.error });
+      updateMessage(recipientHex, msg.id, { error: failed.error });
       return failed;
     },
   );
-  privateSends.add(sending);
-  void sending.finally(() => privateSends.delete(sending));
-  return sending;
 }
 
 export function sendDevRoomMessage(roomId: string, text: string): Promise<ChatMessage> {
@@ -577,8 +629,8 @@ export function sendDevRoomMessage(roomId: string, text: string): Promise<ChatMe
     addRoomMessage(roomId, msg);
     return session.post(name, text).then(
       (post) => {
-        pendingPosts.delete(msg.id);
-        if (chainSession === session) {
+        if (checkSession(active)) {
+          pendingPosts.delete(msg.id);
           updateRoomMessage(roomId, msg.id, { id: post.id, createdAt: post.at, delivered: true });
           refreshChainRooms(session);
         }
@@ -586,7 +638,7 @@ export function sendDevRoomMessage(roomId: string, text: string): Promise<ChatMe
       },
       (error: unknown) => {
         const failed = { ...msg, error: errorText(error) };
-        if (chainSession === session) {
+        if (checkSession(active)) {
           pendingPosts.set(msg.id, { roomId, message: failed });
           updateRoomMessage(roomId, msg.id, failed);
           refreshChainRooms(session);
@@ -617,9 +669,13 @@ async function withDiscovery<T>(
   if (!active) throw new Error("Sign in before using discovery");
   const url = process.env.NEXNET_DISCOVERY_URL;
   if (!url) throw new Error("Set NEXNET_DISCOVERY_URL to a discovery service, then retry");
-  const result = await operation(new DiscoveryClient(active, { url }), active);
-  if (client !== active) throw new Error("Account disconnected during discovery; sign in and retry");
-  return result;
+  try {
+    const result = await operation(new DiscoveryClient(active, { url }), active);
+    if (checkSession(active)) return result;
+  } catch (error) {
+    if (checkSession(active)) throw error;
+  }
+  throw new Error("Account disconnected during discovery; sign in and retry");
 }
 
 export function searchDiscovery(query: { by: "interest" | "language"; value: string }): Promise<DiscoveredUser[]> {
@@ -698,7 +754,9 @@ export function blockDiscoveryIdentity(identityHex: string) {
   return withDiscovery((discovery) => discovery.block(identityHex));
 }
 
-export function disconnectDev(): Promise<void> {
+export function disconnectDev(problem: string | null = null): Promise<void> {
+  const active = client;
+  client = null;
   connecting?.abort();
   connecting = null;
   clearInterval(chainRefresh);
@@ -707,25 +765,20 @@ export function disconnectDev(): Promise<void> {
   chainSession = null;
   chainRooms.clear();
   pendingPosts.clear();
-  const active = client;
-  client = null;
-  void active?.disconnect();
+  awaitingReceipt.clear();
   if (active) {
-    const previous = closing;
-    closing = Promise.allSettled([previous, ...privateSends]).then(async () => {
-      await active.close();
-      active.deviceSigningSecretKey?.fill(0);
-    });
+    closing = active.close().finally(() => active.deviceSigningSecretKey?.fill(0));
   }
-  if (active?.identityChain) {
-    awaitingReceipt.clear();
-    setIdentity(null);
-    setRooms([]);
-    setConversations([]);
-  }
+  setIdentity(null);
+  setActivePeer(null);
+  setActiveRoom(null);
+  setRooms([]);
+  setConversations([]);
+  setConnProblem(problem);
   setConnStatus("disconnected");
   setOnlinePeers(new Set<string>());
   setDiscoveredUsers([]);
+  navigate("login");
   return closing;
 }
 
