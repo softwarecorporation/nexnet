@@ -209,7 +209,7 @@ export class HotStuff {
     if (stateRoot !== block.stateRoot) throw new Error("Proposal state root differs from local execution");
   }
   /** A validly signed proposal from a branch that can no longer reach our committed head. */
-  private isObsoleteProposal(block: Proposal): boolean {
+  private isObsoleteBlock(block: Proposal): boolean {
     if (!this.committee.verifyProposal(block)) return false;
     const parent = block.parent === this.committee.id ? { height: 0, timestamp: 0 } : this.blocks.get(block.parent);
     const staleParent = this.obsolete.get(block.parent);
@@ -258,6 +258,10 @@ export class HotStuff {
   }
   proposal(id: string): Proposal | null {
     return structuredClone(this.blocks.get(id) ?? null);
+  }
+  /** True for a validly signed proposal ignored because it cannot extend committed ancestry. */
+  isObsoleteProposal(id: string): boolean {
+    return this.obsolete.has(id);
   }
   committedBlocks(): Proposal[] {
     const committed: Proposal[] = [];
@@ -337,7 +341,7 @@ export class HotStuff {
       const block = proposalSchema.parse(input);
       if (this.obsolete.has(block.id)) return null;
       if (!this.blocks.has(block.id)) {
-        if (this.isObsoleteProposal(block)) {
+        if (this.isObsoleteBlock(block)) {
           this.obsolete.set(block.id, { height: block.height, timestamp: block.timestamp });
           return null;
         }

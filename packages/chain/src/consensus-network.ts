@@ -138,11 +138,16 @@ export class ConsensusNetwork {
     }
     // A page may end before these certificates' ancestors. Finish importing first.
     if (offset < status.count) return;
-    await node.receiveQC(status.highQC);
+    // Votes and certificates for a valid instruction we ignored as obsolete can never
+    // contribute to committed ancestry. Do not let them abort the rest of peer sync.
+    const obsolete = (blockId: string) => node.isObsoleteProposal(blockId);
+    if (!obsolete(status.highQC.blockId)) await node.receiveQC(status.highQC);
     if (status.timeoutCertificate)
-      for (const timeout of status.timeoutCertificate.timeouts) await node.receiveTimeout(timeout);
-    if (status.lastTimeout) await node.receiveTimeout(status.lastTimeout);
-    if (status.lastVote) await node.receiveVote(status.lastVote);
+      for (const timeout of status.timeoutCertificate.timeouts)
+        if (!obsolete(timeout.highQC.blockId)) await node.receiveTimeout(timeout);
+    if (status.lastTimeout && !obsolete(status.lastTimeout.highQC.blockId))
+      await node.receiveTimeout(status.lastTimeout);
+    if (status.lastVote && !obsolete(status.lastVote.blockId)) await node.receiveVote(status.lastVote);
     if (this.input.mempool) {
       const pending = z
         .array(transactionSchema)

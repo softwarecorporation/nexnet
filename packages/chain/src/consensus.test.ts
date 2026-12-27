@@ -356,6 +356,8 @@ test("a superseded proposal and its descendants are ignored during catch-up with
   expect(await node.receiveProposal(stale3)).toBeNull();
   expect(node.checkpoint()).toEqual(before);
   expect(node.proposal(stale3.id)).toBeNull();
+  expect(node.isObsoleteProposal(stale3.id)).toBe(true);
+  expect(node.isObsoleteProposal("f".repeat(64))).toBe(false);
 
   // A child on the stale branch must also be ignored; its parent was never admitted.
   const votes = [0, 1, 2].map((index) =>
