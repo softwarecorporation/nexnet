@@ -146,8 +146,11 @@ optional host callbacks. `drain()` waits for accepted requests before shutdown.
 ## Chain-backed native agent
 
 The Bun agent selects chain mode when either `NEXNET_CHAIN_ENDPOINT` or
-`NEXNET_CHAIN_GENESIS` is set. Both values are required. Invalid or incomplete
-configuration fails startup without opening the development wallet.
+`NEXNET_CHAIN_GENESIS` is set. Both values are required. `NEXNET_CHAIN_ENDPOINT`
+can list comma-separated origins for the same pinned genesis; the client fails
+over only on connection or timeout failures, never after a validation error or
+redirect. Invalid or incomplete configuration fails startup without opening
+the development wallet.
 
 Chain mode supports `serve`. Set `NEXNET_IDENTITY` to the existing full
 64-character lowercase hex identity, and `NEXNET_SSH_KEY` to an Ed25519 key

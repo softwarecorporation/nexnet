@@ -85,9 +85,12 @@ leader. After a timeout, validators also contact the next leader, which collects
 timeouts to replace the unavailable leader. Every other committee member must
 have a configured endpoint.
 
-The transport imports signed proposal history in bounded pages. Polling,
-history catch-up, and unaggregated certificates still prevent a claim of the
-design's linear byte complexity per view. Its transaction queue is bounded to 32 entries,
+The transport imports signed proposal history in bounded pages. A restarted
+validator can still list validly signed proposals from a branch that lost to a
+newer final block. Peers ignore such obsolete proposals and their descendants
+without voting on or admitting them, then continue importing canonical history.
+Polling, history catch-up, and unaggregated certificates still prevent a claim
+of the design's linear byte complexity per view. Its transaction queue is bounded to 32 entries,
 exists only in memory, and never acknowledges finality at queue admission.
 Clients can retry the same signed transaction after a restart. Selection orders
 transactions by digest, defers unmet dependencies, and skips rule rejections.
@@ -213,8 +216,15 @@ before replacing the client's credentials.
 The standalone relay, presence Worker, discovery Worker, and relay Worker
 accept `NEXNET_CHAIN_ENDPOINT` and `NEXNET_CHAIN_GENESIS`. The genesis JSON is
 independently pinned operator configuration. Setting only one value fails
-startup. Omitting both preserves the legacy development mode. Discovery reads
-usernames from the chain rather than accepting a profile's claimed username.
+startup. Omitting both preserves the legacy development mode. `NEXNET_CHAIN_ENDPOINT`
+may list comma-separated origins for the same pinned genesis. `NexnetChain`
+tries the remaining origins only when a request cannot obtain a response, then
+keeps the working origin. Responses are still validated against the pinned
+genesis; a wrong genesis, invalid proof, rollback, redirect, or mixed history
+fails closed instead of being retried on another origin. Redirects are never
+followed, requests omit credentials and cookies, and origins cannot contain
+credentials, paths, queries, or fragments. Discovery reads usernames from the
+chain rather than accepting a profile's claimed username.
 
 Native persistent clients also accept `identityChain`. Synchronize the chain
 before calling `createPersistentClient` or `openPersistentClient`. Supply

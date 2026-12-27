@@ -76,61 +76,109 @@ export function chainFromEnv(env: ChainEnvironment, fetch?: ChainFetch): NexnetC
   if (env.NEXNET_CHAIN_ENDPOINT === undefined && env.NEXNET_CHAIN_GENESIS === undefined) return null;
   if (!env.NEXNET_CHAIN_ENDPOINT || !env.NEXNET_CHAIN_GENESIS)
     throw new Error("Set both NEXNET_CHAIN_ENDPOINT and the independently pinned NEXNET_CHAIN_GENESIS");
+  const urls = env.NEXNET_CHAIN_ENDPOINT.split(",").map((url) => url.trim());
+  if (urls.some((url) => !url))
+    throw new Error("Set NEXNET_CHAIN_ENDPOINT to one or more comma-separated bare origins");
   return new NexnetChain({
-    url: env.NEXNET_CHAIN_ENDPOINT,
+    url: urls,
     genesis: z.union([genesisSchema, committeeGenesisSchema]).parse(JSON.parse(env.NEXNET_CHAIN_GENESIS)),
     fetch,
   });
 }
 
-/** Browser-safe client. Trust comes from the caller's pinned genesis, not the URL. */
+/** Browser-safe client. Trust comes from the caller's pinned genesis, not any endpoint URL. */
 export class NexnetChain {
   readonly genesis: Genesis | CommitteeGenesis;
   readonly id: string;
-  readonly url: string;
+  /** All configured origins, in operator preference order. */
+  readonly urls: readonly string[];
+  get url(): string {
+    return this.urls[this.activeUrl]!;
+  }
   readonly fetch: ChainFetch;
+  private readonly redirect: "error" | "manual" = "error";
+  private activeUrl = 0;
   private blocks: ChainInclusion[] = [];
   private committeeBlocks: Proposal[] = [];
   private head: { height: number; id: string };
   private lookupHead: { height: number; id: string } | null = null;
   private readonly committee: Committee | null;
   private syncing: Promise<void> | null = null;
-  constructor(config: { url: string; genesis: Genesis | CommitteeGenesis; fetch?: ChainFetch }) {
-    const url = new URL(config.url);
-    if (
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      url.pathname !== "/" ||
-      (url.protocol !== "https:" &&
-        !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
-    )
-      throw new Error("Use a bare HTTPS chain origin (HTTP is permitted only for local development)");
-    this.url = url.origin;
-    this.fetch = config.fetch ?? globalThis.fetch;
+  constructor(config: { url: string | readonly string[]; genesis: Genesis | CommitteeGenesis; fetch?: ChainFetch }) {
+    const candidates = typeof config.url === "string" ? [config.url] : [...config.url];
+    if (!candidates.length) throw new Error("At least one chain endpoint is required");
+    const urls = candidates.map((candidate) => {
+      const url = new URL(candidate.trim());
+      if (
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        url.pathname !== "/" ||
+        (url.protocol !== "https:" &&
+          !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+      )
+        throw new Error("Use a bare HTTPS chain origin (HTTP is permitted only for local development)");
+      return url.origin;
+    });
+    this.urls = Object.freeze([...new Set(urls)]);
+    this.fetch = config.fetch ?? globalThis.fetch.bind(globalThis);
+    // With failover, treat redirect responses explicitly so they fail closed instead
+    // of surfacing as a transport error and being retried on another endpoint.
+    // Workerd otherwise rejects redirect: "error"; probe locally so no request is sent.
+    if (this.urls.length > 1) {
+      this.redirect = "manual";
+    } else {
+      try {
+        if (!config.fetch) new Request(this.urls[0]!, { redirect: "error" });
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        this.redirect = "manual";
+      }
+    }
     this.genesis = z.union([genesisSchema, committeeGenesisSchema]).parse(config.genesis);
     this.committee = this.genesis.version === 2 ? new Committee(this.genesis) : null;
     this.id = this.genesis.version === 1 ? chainId(this.genesis) : new Committee(this.genesis).id;
     this.head = { height: 0, id: this.id };
   }
 
-  private fetchResponse(path: string, tx?: Transaction): Promise<Response> {
-    return this.fetch(`${this.url}${path}`, {
+  private async fetchResponse(path: string, tx?: Transaction): Promise<{ response: Response; index: number }> {
+    const options = (): RequestInit => ({
       method: tx ? "POST" : "GET",
       credentials: "omit",
-      redirect: "error",
+      redirect: this.redirect,
       headers: tx ? { "content-type": "application/json" } : {},
       body: tx ? JSON.stringify(tx) : undefined,
       signal: AbortSignal.timeout(20_000),
     });
+    if (this.urls.length === 1) return { response: await this.fetch(`${this.urls[0]}${path}`, options()), index: 0 };
+    let lastError: unknown;
+    for (let attempt = 0; attempt < this.urls.length; attempt++) {
+      const index = (this.activeUrl + attempt) % this.urls.length;
+      try {
+        const response = await this.fetch(`${this.urls[index]}${path}`, options());
+        return { response, index };
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw new Error("No reachable configured chain endpoint", { cause: lastError });
   }
 
-  private async request(path: string): Promise<unknown> {
-    return this.readResponse(await this.fetchResponse(path));
+  private async request(path: string): Promise<{ value: unknown; index: number }> {
+    const { response, index } = await this.fetchResponse(path);
+    return { value: await this.readResponse(response), index };
   }
 
   private async readResponse(response: Response): Promise<unknown> {
+    if (
+      response.redirected ||
+      response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      await response.body?.cancel();
+      throw new Error("Chain redirects are not allowed");
+    }
     const length = Number(response.headers.get("content-length"));
     if (length > 2_000_000) throw new Error("Chain response too large");
     const reader = response.body?.getReader();
@@ -167,9 +215,12 @@ export class NexnetChain {
       if (!this.committee) throw new Error("Missing pinned committee");
       return this.synchronizeCommittee(this.committee);
     }
+    let endpoint = this.activeUrl;
+    const infoResponse = await this.request("/v1/chain/info");
+    endpoint = infoResponse.index;
     const info = z
       .object({ genesis: genesisSchema, height: z.number().int().nonnegative(), head: z.string() })
-      .parse(await this.request("/v1/chain/info"));
+      .parse(infoResponse.value);
     if (chainId(info.genesis) !== this.id) throw new Error("Chain genesis differs from the pinned network");
     this.checkLookupCheckpoint({ height: info.height, id: info.head });
     if (info.height < this.blocks.length) throw new Error("Chain endpoint rolled back previously observed blocks");
@@ -178,9 +229,9 @@ export class NexnetChain {
     let timestamp = this.blocks.at(-1)?.timestamp ?? 0;
     let height = this.blocks.length;
     while (height < info.height) {
-      const page = z
-        .object({ blocks: z.array(blockSchema).min(1).max(100) })
-        .parse(await this.request(`/v1/chain/blocks?after=${height}`));
+      const pageResponse = await this.request(`/v1/chain/blocks?after=${height}`);
+      endpoint = pageResponse.index;
+      const page = z.object({ blocks: z.array(blockSchema).min(1).max(100) }).parse(pageResponse.value);
       for (const block of page.blocks) {
         if (height === info.height) break;
         if (
@@ -200,9 +251,13 @@ export class NexnetChain {
     this.checkLookupCheckpoint({ height, id: parent });
     this.blocks.push(...incoming);
     this.head = { height, id: parent };
+    this.activeUrl = endpoint;
   }
 
   private async synchronizeCommittee(committee: Committee): Promise<void> {
+    let endpoint = this.activeUrl;
+    const infoResponse = await this.request("/v2/chain/info");
+    endpoint = infoResponse.index;
     const info = z
       .object({
         genesis: committeeGenesisSchema,
@@ -210,12 +265,13 @@ export class NexnetChain {
         head: z.string(),
         proof: finalitySchema.nullable(),
       })
-      .parse(await this.request("/v2/chain/info"));
+      .parse(infoResponse.value);
     if (new Committee(info.genesis).id !== this.id || info.height < this.head.height)
       throw new Error("Committee endpoint changed its genesis or rolled back finalized history");
     this.checkLookupCheckpoint({ height: info.height, id: info.head });
     if (info.height === 0) {
       if (info.head !== this.id || info.proof !== null) throw new Error("Invalid empty committee checkpoint");
+      this.activeUrl = endpoint;
       return;
     }
     if (
@@ -229,9 +285,9 @@ export class NexnetChain {
     let previous = this.committeeBlocks.at(-1);
     let height = this.head.height;
     while (height < info.height) {
-      const page = z
-        .object({ blocks: z.array(proposalSchema).min(1).max(4) })
-        .parse(await this.request(`/v2/chain/blocks?after=${height}`));
+      const pageResponse = await this.request(`/v2/chain/blocks?after=${height}`);
+      endpoint = pageResponse.index;
+      const page = z.object({ blocks: z.array(proposalSchema).min(1).max(4) }).parse(pageResponse.value);
       for (const block of page.blocks) {
         if (height === info.height) break;
         if (
@@ -265,6 +321,7 @@ export class NexnetChain {
       ),
     );
     this.head = { height, id: info.head };
+    this.activeUrl = endpoint;
   }
 
   async sync(): Promise<void> {
@@ -298,9 +355,10 @@ export class NexnetChain {
     let timestamp: number | null;
     let proof: unknown;
     if (this.genesis.version === 2) {
+      const reply = await this.request(`/v2/chain/usernames/${name}`);
       const response = z
         .object({ genesis: committeeGenesisSchema, finality: finalitySchema.nullable(), proof: usernameProofSchema })
-        .parse(await this.request(`/v2/chain/usernames/${name}`));
+        .parse(reply.value);
       if (
         !this.committee ||
         new Committee(response.genesis).id !== this.id ||
@@ -312,25 +370,33 @@ export class NexnetChain {
       checkpoint = { height: block?.height ?? 0, id: block?.id ?? this.id };
       timestamp = block?.timestamp ?? null;
       proof = response.proof;
-    } else {
-      const response = z
-        .object({ genesis: genesisSchema, block: blockSchema.nullable(), proof: usernameProofSchema })
-        .parse(await this.request(`/v1/chain/usernames/${name}`));
-      const block = response.block;
-      if (
-        chainId(response.genesis) !== this.id ||
-        (block && !verifyBlock(block, this.genesis, block.parent, block.height))
-      )
-        throw new Error("Invalid username validator signature or pinned genesis");
-      stateRoot = block?.stateRoot ?? emptyStateRoot;
-      checkpoint = { height: block?.height ?? 0, id: block?.id ?? this.id };
-      timestamp = block?.timestamp ?? null;
-      proof = response.proof;
+      if (timestamp !== null && timestamp > Date.now() + 300_000)
+        throw new Error("Username checkpoint is in the future");
+      this.checkLookupCheckpoint(checkpoint);
+      const identity = verifyUsernameProof(stateRoot, name, proof);
+      this.lookupHead = checkpoint;
+      this.activeUrl = reply.index;
+      return { identity, checkpoint: { ...checkpoint }, timestamp };
     }
+    const reply = await this.request(`/v1/chain/usernames/${name}`);
+    const response = z
+      .object({ genesis: genesisSchema, block: blockSchema.nullable(), proof: usernameProofSchema })
+      .parse(reply.value);
+    const block = response.block;
+    if (
+      chainId(response.genesis) !== this.id ||
+      (block && !verifyBlock(block, this.genesis, block.parent, block.height))
+    )
+      throw new Error("Invalid username validator signature or pinned genesis");
+    stateRoot = block?.stateRoot ?? emptyStateRoot;
+    checkpoint = { height: block?.height ?? 0, id: block?.id ?? this.id };
+    timestamp = block?.timestamp ?? null;
+    proof = response.proof;
     if (timestamp !== null && timestamp > Date.now() + 300_000) throw new Error("Username checkpoint is in the future");
     this.checkLookupCheckpoint(checkpoint);
     const identity = verifyUsernameProof(stateRoot, name, proof);
     this.lookupHead = checkpoint;
+    this.activeUrl = reply.index;
     return { identity, checkpoint: { ...checkpoint }, timestamp };
   }
 
@@ -339,9 +405,9 @@ export class NexnetChain {
     if (tx.command.chainId !== this.id) throw new Error("Transaction is for another chain");
     const id = transactionId(tx);
     const inclusion = () => this.blocks.findLast((block) => transactionId(block.transaction) === id);
-    let response: Response;
+    let attempt: { response: Response; index: number };
     try {
-      response = await this.fetchResponse(`/v${this.genesis.version}/chain/transactions`, tx);
+      attempt = await this.fetchResponse(`/v${this.genesis.version}/chain/transactions`, tx);
     } catch (error) {
       // A room post can commit before the reply is lost. A poll already in flight can predate that commit.
       if (tx.command.action.type !== "room.post" || error instanceof ChainRequestError) throw error;
@@ -351,7 +417,8 @@ export class NexnetChain {
       if (!included) throw error;
       return included;
     }
-    const reply = await this.readResponse(response);
+    const reply = await this.readResponse(attempt.response);
+    this.activeUrl = attempt.index;
     if (this.genesis.version === 2) {
       const result = z.object({ id: z.string() }).parse(reply);
       if (result.id !== id) throw new Error("Endpoint acknowledged another transaction");

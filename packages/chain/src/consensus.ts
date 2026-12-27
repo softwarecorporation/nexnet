@@ -69,6 +69,9 @@ export class HotStuff {
   readonly committee: Committee;
   readonly validator: string;
   private blocks = new Map<string, Proposal>();
+  // Validly signed proposals that can never extend our committed history. Retained only
+  // to recognize descendants during peer catch-up; never voted on or exposed as blocks.
+  private obsolete = new Map<string, { height: number; timestamp: number }>();
   private votes = new Map<string, Map<string, Vote>>();
   private timeouts = new Map<number, Map<string, Timeout>>();
   private state: ConsensusSnapshot;
@@ -205,6 +208,24 @@ export class HotStuff {
     });
     if (stateRoot !== block.stateRoot) throw new Error("Proposal state root differs from local execution");
   }
+  /** A validly signed proposal from a branch that can no longer reach our committed head. */
+  private isObsoleteProposal(block: Proposal): boolean {
+    if (!this.committee.verifyProposal(block)) return false;
+    const parent = block.parent === this.committee.id ? { height: 0, timestamp: 0 } : this.blocks.get(block.parent);
+    const staleParent = this.obsolete.get(block.parent);
+    if (!parent && !staleParent) return false;
+    const parentHeight = parent?.height ?? staleParent!.height;
+    const parentTimestamp = parent?.timestamp ?? staleParent!.timestamp;
+    if (
+      block.height !== parentHeight + 1 ||
+      block.timestamp < parentTimestamp ||
+      block.timestamp > (this.config.now ?? Date.now)() + 300_000 ||
+      new TextEncoder().encode(JSON.stringify(block)).length > 262_144
+    )
+      return false;
+    if (staleParent) return true;
+    return !this.extends(block.parent, this.state.committed);
+  }
   private observeQC(qc: QuorumCertificate): void {
     this.knownQC(qc);
     const tip = this.blocks.get(qc.blockId);
@@ -314,7 +335,12 @@ export class HotStuff {
   receiveProposal(input: unknown): Promise<Vote | null> {
     return this.serialize(async () => {
       const block = proposalSchema.parse(input);
+      if (this.obsolete.has(block.id)) return null;
       if (!this.blocks.has(block.id)) {
+        if (this.isObsoleteProposal(block)) {
+          this.obsolete.set(block.id, { height: block.height, timestamp: block.timestamp });
+          return null;
+        }
         await this.validateProposal(block);
         this.blocks.set(block.id, block);
       } else if (!this.committee.verifyProposal(block)) throw new Error("Invalid signed proposal");

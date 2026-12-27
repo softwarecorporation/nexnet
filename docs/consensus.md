@@ -17,6 +17,10 @@ The SQLite adapter and inauguration executor are in `consensus-node.ts`.
 `committee-node.ts` connects a bounded public transaction queue to the HTTP
 transport in `consensus-network.ts`. Votes, proposals, and timeouts become
 durable before the engine releases them. Restart replays proposal execution.
+A restarted validator may retain a validly signed proposal whose branch lost to
+later finality. Peers ignore that obsolete proposal and its descendants as
+catch-up entries; they never vote on them or admit them as committed ancestry,
+and keep importing the certified branch that follows it in the validator's log.
 
 The browser client verifies a three-chain finality proof before accepting
 public history. The room library uses this same path for wallet authorization

@@ -9,8 +9,9 @@ import { cdeEncode, fromHex, toHex, toBase64Url, parseSshPublicKey, sshFingerpri
 import type { PasskeyAssertion } from "@nexnet/types";
 import { ChainNode } from "./node.js";
 import { Inauguration } from "./inauguration.js";
-import { NexnetChain } from "./client.js";
+import { NexnetChain, chainFromEnv } from "./client.js";
 import {
+  chainId,
   commandSchema,
   blockSchema,
   genesisSchema,
@@ -699,6 +700,152 @@ describe.skipIf(!binary)("actual inauguration chain", () => {
   }, 30_000);
 });
 
+const emptyGenesis = {
+  version: 1 as const,
+  network: "test",
+  validator: "11".repeat(32),
+  application: "22".repeat(32),
+  owner: null,
+};
+
+test("chain sync works with Worker and browser fetch receiver checks", async () => {
+  const original = globalThis.fetch;
+  const requests: string[][] = [];
+  globalThis.fetch = new Proxy(original, {
+    apply(_target, receiver, [url, options]) {
+      if (receiver !== undefined && receiver !== globalThis) throw new TypeError("Illegal invocation");
+      requests.push([url, options.redirect, options.credentials]);
+      return Promise.resolve(Response.json({ genesis: emptyGenesis, height: 0, head: chainId(emptyGenesis) }));
+    },
+  });
+  try {
+    await new NexnetChain({ url: "https://chain.invalid", genesis: emptyGenesis }).sync();
+    expect(requests).toEqual([["https://chain.invalid/v1/chain/info", "error", "omit"]]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("chain sync refuses redirects on Workers without redirect error mode and can recover", async () => {
+  const originalRequest = globalThis.Request;
+  const originalFetch = globalThis.fetch;
+  const requests: Request[] = [];
+  globalThis.Request = new Proxy(originalRequest, {
+    construct(target, args) {
+      if (args[1]?.redirect === "error") throw new TypeError("Unsupported redirect mode");
+      return Reflect.construct(target, args);
+    },
+  });
+  globalThis.fetch = new Proxy(originalFetch, {
+    apply(_target, _receiver, [url, options]) {
+      requests.push(new Request(url, options));
+      if (requests.length === 1) return Promise.resolve(Response.redirect("https://other.invalid", 307));
+      return Promise.resolve(Response.json({ genesis: emptyGenesis, height: 0, head: chainId(emptyGenesis) }));
+    },
+  });
+  try {
+    const chain = new NexnetChain({ url: "https://chain.invalid", genesis: emptyGenesis });
+    await expect(chain.sync()).rejects.toThrow("Chain redirect");
+    expect(requests).toHaveLength(1);
+    await chain.sync();
+    expect(requests.map((r) => [r.url, r.redirect])).toEqual([
+      ["https://chain.invalid/v1/chain/info", "manual"],
+      ["https://chain.invalid/v1/chain/info", "manual"],
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.Request = originalRequest;
+  }
+});
+
 test("missing inauguration is an error, never a TypeScript rules fallback", () => {
   expect(() => new Inauguration("/no-such-inauguration-binary", workRoot)).toThrow("Build inauguration");
+});
+
+test("chain failover uses the next configured origin only after transport failure and keeps the pinned genesis", async () => {
+  const first = "https://one.invalid";
+  const second = "https://two.invalid";
+  const good = { genesis: emptyGenesis, height: 0, head: chainId(emptyGenesis) };
+  const seen: string[] = [];
+  const seenOptions: RequestInit[] = [];
+  const fakeFetch = async (input: string, options?: RequestInit) => {
+    seen.push(input);
+    seenOptions.push(options ?? {});
+    if (input.startsWith(first)) throw new TypeError("connect ECONNREFUSED");
+    return Response.json(good);
+  };
+  const chain = new NexnetChain({ url: [first, second], genesis: emptyGenesis, fetch: fakeFetch });
+  expect(chain.urls).toEqual([first, second]);
+  await chain.sync();
+  expect(chain.url).toBe(second);
+  expect(seen).toEqual([`${first}/v1/chain/info`, `${second}/v1/chain/info`]);
+  expect(
+    seenOptions.every(
+      (options) =>
+        options.method === "GET" &&
+        options.redirect === "manual" &&
+        options.credentials === "omit" &&
+        !Object.keys(options.headers ?? {}).some((name) => /^(cookie|authorization)$/i.test(name)),
+    ),
+  ).toBe(true);
+  // The working endpoint stays selected until it fails as well.
+  seen.length = 0;
+  await chain.sync();
+  expect(seen).toEqual([`${second}/v1/chain/info`]);
+  expect(chain.checkpoint()).toEqual({ height: 0, id: chain.id });
+});
+
+test("chain failover fails closed on wrong genesis, redirects and an exhausted list without leaking credentials", async () => {
+  const first = "https://one.invalid";
+  const second = "https://two.invalid";
+  const other = { ...emptyGenesis, network: "other" };
+  const calls: string[] = [];
+  const routes = new Map<string, () => Response | Promise<Response>>();
+  const fakeFetch = async (input: string) => {
+    calls.push(input);
+    const route = routes.get(new URL(input).origin + new URL(input).pathname);
+    if (!route) throw new TypeError("connect ECONNREFUSED");
+    return route();
+  };
+  const chain = new NexnetChain({ url: [first, second], genesis: emptyGenesis, fetch: fakeFetch });
+  routes.set(`${first}/v1/chain/info`, () => Response.json({ genesis: other, height: 0, head: chainId(other) }));
+  routes.set(`${second}/v1/chain/info`, () =>
+    Response.json({ genesis: emptyGenesis, height: 0, head: chainId(emptyGenesis) }),
+  );
+  await expect(chain.sync()).rejects.toThrow("pinned network");
+  expect(calls).toEqual([`${first}/v1/chain/info`]);
+  expect(chain.checkpoint()).toEqual({ height: 0, id: chain.id });
+
+  calls.length = 0;
+  routes.set(`${first}/v1/chain/info`, () => Response.redirect("https://redirect.invalid/steal", 307));
+  await expect(chain.sync()).rejects.toThrow("Chain redirects are not allowed");
+  expect(calls).toEqual([`${first}/v1/chain/info`]);
+  expect(chain.checkpoint()).toEqual({ height: 0, id: chain.id });
+
+  calls.length = 0;
+  routes.clear();
+  await expect(chain.sync()).rejects.toThrow("No reachable configured chain endpoint");
+  expect(calls).toEqual([`${first}/v1/chain/info`, `${second}/v1/chain/info`]);
+  expect(chain.checkpoint()).toEqual({ height: 0, id: chain.id });
+});
+
+test("chain endpoint configuration accepts a comma-separated list and rejects credentials, paths and empty entries", async () => {
+  const good = { genesis: emptyGenesis, height: 0, head: chainId(emptyGenesis) };
+  const env = {
+    NEXNET_CHAIN_ENDPOINT: "https://one.invalid, https://two.invalid",
+    NEXNET_CHAIN_GENESIS: JSON.stringify(emptyGenesis),
+  };
+  const chain = chainFromEnv(env, async () => Response.json(good))!;
+  expect(chain.urls).toEqual(["https://one.invalid", "https://two.invalid"]);
+  for (const bad of [
+    "https://one.invalid,",
+    "https://one.invalid,,https://two.invalid",
+    "http://example.invalid",
+    "https://user:pass@one.invalid",
+    "https://one.invalid/path",
+    "https://one.invalid?x=1",
+  ]) {
+    expect(() => chainFromEnv({ ...env, NEXNET_CHAIN_ENDPOINT: bad })).toThrow();
+  }
+  expect(() => new NexnetChain({ url: [], genesis: emptyGenesis })).toThrow("At least one");
 });

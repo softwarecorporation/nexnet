@@ -339,3 +339,76 @@ test.skipIf(!binary)(
   },
   30_000,
 );
+
+test("a superseded proposal and its descendants are ignored during catch-up without changing committed history", async () => {
+  const f = await network();
+  const rounds = [];
+  for (let i = 0; i < 5; i++) rounds.push(await f.round());
+  const [block1, block2, block3] = rounds.map((round) => round.block);
+  const qc2 = rounds[1]!.qc!;
+  // A validly signed sibling of block3 whose parent is only block2, so it no longer
+  // extends the committed block3. This is what a restarted stale leader still serves.
+  const proposer3 = f.keys.find((key) => toHex(key.publicKey) === block3!.proposer)!;
+  const { id: _id, signature: _signature, ...body } = block3!;
+  const stale3 = signProposal({ ...body, timestamp: body.timestamp + 1 }, proposer3.secretKey);
+  const node = f.nodes[0]!;
+  const before = node.checkpoint();
+  expect(await node.receiveProposal(stale3)).toBeNull();
+  expect(node.checkpoint()).toEqual(before);
+  expect(node.proposal(stale3.id)).toBeNull();
+
+  // A child on the stale branch must also be ignored; its parent was never admitted.
+  const votes = [0, 1, 2].map((index) =>
+    signVote({ chainId: node.committee.id, epoch: 0, view: stale3.view, blockId: stale3.id }, f.keys[index]!.secretKey),
+  );
+  const staleQC = {
+    chainId: node.committee.id,
+    epoch: 0,
+    view: stale3.view,
+    blockId: stale3.id,
+    votes: votes
+      .map(({ validator, signature }) => ({ validator, signature }))
+      .sort((a, b) => a.validator.localeCompare(b.validator)),
+  };
+  expect(node.committee.verifyQC(staleQC)).toBe(true);
+  const view4 = stale3.view + 1;
+  const proposer4 = f.keys.find((key) => toHex(key.publicKey) === node.committee.leader(view4))!;
+  const stale4 = signProposal(
+    {
+      version: 2,
+      chainId: node.committee.id,
+      epoch: 0,
+      view: view4,
+      height: stale3.height + 1,
+      parent: stale3.id,
+      justify: staleQC,
+      timeout: null,
+      proposer: toHex(proposer4.publicKey),
+      timestamp: stale3.timestamp,
+      transactions: [],
+      stateRoot: stale3.stateRoot,
+    },
+    proposer4.secretKey,
+  );
+  expect(await node.receiveProposal(stale4)).toBeNull();
+  expect(node.proposal(stale4.id)).toBeNull();
+  expect(node.checkpoint()).toEqual(before);
+  // Normal consensus continues on the committed branch.
+  const next = await f.round();
+  expect(next.qc).not.toBeNull();
+  expect(
+    node
+      .committedBlocks()
+      .map((block) => block.id)
+      .slice(0, 3),
+  ).toEqual([block1!.id, block2!.id, block3!.id]);
+});
+
+test("invalid signatures are still rejected before stale classification", async () => {
+  const f = await network();
+  for (let i = 0; i < 5; i++) await f.round();
+  const block = (await f.round()).block;
+  const { id: _id, signature: _signature, ...body } = block;
+  const tampered = { ...body, id: block.id, signature: "00".repeat(64) };
+  await expect(f.nodes[0]!.receiveProposal(tampered)).rejects.toThrow("Invalid signed proposal");
+});
